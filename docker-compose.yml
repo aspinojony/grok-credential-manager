@@ -1,0 +1,30 @@
+services:
+  gcm:
+    build: .
+    image: grok-credential-manager:2.0
+    container_name: gcm
+    ports:
+      - "8787:8787"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8787"
+      DATA_DIR: /data
+      PANEL_TOKEN: ${PANEL_TOKEN:-}
+      MASTER_KEY: ${MASTER_KEY:-}
+      CPA_BASE_URL: ${CPA_BASE_URL:-}
+      CPA_MANAGEMENT_KEY: ${CPA_MANAGEMENT_KEY:-}
+      WRITE_SITES_MODE: ${WRITE_SITES_MODE:-default}
+      ENABLE_WORKERS: ${ENABLE_WORKERS:-true}
+      ENABLE_QUOTA_WORKER: ${ENABLE_QUOTA_WORKER:-true}
+      ALERT_WARN_PCT: ${ALERT_WARN_PCT:-80}
+      ALERT_CRITICAL_PCT: ${ALERT_CRITICAL_PCT:-95}
+      ENABLE_DESKTOP_NOTIFY: "false"
+      # Browser mint needs host Chrome — leave false in Docker
+      AUTO_REMINT: "false"
+      MINT_HEADLESS: "true"
+    volumes:
+      - gcm-data:/data
+    restart: unless-stopped
+
+volumes:
+  gcm-data:

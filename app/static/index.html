@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>Grok Credential Manager</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div id="authGate" class="auth-gate hidden">
+    <div class="auth-card">
+      <div class="brand" style="margin-bottom:18px;padding:0">
+        <div class="brand-mark">G</div>
+        <div>
+          <div class="brand-title">GCM</div>
+          <div class="brand-sub">Secure access</div>
+        </div>
+      </div>
+      <h1>面板鉴权</h1>
+      <p class="hint">此实例启用了 PANEL_TOKEN，请输入访问令牌。</p>
+      <input id="authToken" type="password" placeholder="Panel token" autocomplete="current-password" />
+      <div class="row" style="margin-top:12px">
+        <button class="btn primary" id="btnAuth">进入控制台</button>
+      </div>
+      <p class="hint" id="authErr"></p>
+    </div>
+  </div>
+
+  <div id="wizard" class="wizard hidden">
+    <div class="wizard-card">
+      <div class="brand" style="margin-bottom:16px;padding:0">
+        <div class="brand-mark">G</div>
+        <div>
+          <div class="brand-title">GCM</div>
+          <div class="brand-sub">Setup</div>
+        </div>
+      </div>
+      <h1>欢迎使用 Grok Credential Manager</h1>
+      <p class="hint">多账号 OAuth 池 · 自动续期 · 可接入任意兼容中转站</p>
+      <div class="wizard-steps">
+        <label>站点名称
+          <input id="wizName" value="My Relay" />
+        </label>
+        <label>适配器
+          <select id="wizAdapter"></select>
+        </label>
+        <div id="wizFields"></div>
+        <label class="check"><input type="checkbox" id="wizSkip" /> 跳过，稍后配置（仅用本地）</label>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn primary" id="btnWizSave">保存并进入</button>
+      </div>
+      <p class="hint" id="wizMsg"></p>
+    </div>
+  </div>
+
+  <div class="shell" id="appShell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">G</div>
+        <div>
+          <div class="brand-title" id="brandTitle">GCM</div>
+          <div class="brand-sub" id="brandSub">Credential Manager</div>
+        </div>
+      </div>
+      <nav class="nav">
+        <button class="nav-item active" data-view="dashboard"><span class="nav-ico">◈</span>总览</button>
+        <button class="nav-item" data-view="accounts"><span class="nav-ico">◎</span>账号池</button>
+        <button class="nav-item" data-view="usage"><span class="nav-ico">▣</span>用量 / 推荐</button>
+        <button class="nav-item" data-view="sites"><span class="nav-ico">⬡</span>中转站点</button>
+        <button class="nav-item" data-view="settings"><span class="nav-ico">⚙</span>设置</button>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="hint" id="activeSiteLabel">活跃站点：-</div>
+        <div class="hint" id="versionLabel"></div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="top">
+        <div>
+          <h1 id="viewTitle">总览</h1>
+          <p class="sub" id="viewSub">账号健康 · 中转同步 · 周额度</p>
+        </div>
+        <div class="top-actions">
+          <button id="btnSync" class="btn">同步活跃站</button>
+          <button id="btnUsage" class="btn">刷新周额度</button>
+          <button id="btnRefreshAll" class="btn primary">批量续期</button>
+          <button id="btnMintBatch" class="btn warn">批量 Mint</button>
+        </div>
+      </header>
+
+      <div id="alertBanner" class="alert-banner hidden" role="status"></div>
+
+      <!-- Dashboard -->
+      <section class="view active" id="view-dashboard">
+        <section class="cards" id="cards">
+          <div class="card"><div class="k">本地账号</div><div class="v" id="statTotal">-</div></div>
+          <div class="card good"><div class="k">Active</div><div class="v" id="statActive">-</div></div>
+          <div class="card bad"><div class="k">异常</div><div class="v" id="statDead">-</div></div>
+          <div class="card"><div class="k">远端凭证</div><div class="v" id="statRemote">-</div></div>
+          <div class="card"><div class="k">近 1h 成功</div><div class="v" id="statUsage1h">-</div></div>
+          <div class="card"><div class="k">累计成功</div><div class="v" id="statUsageAll">-</div></div>
+          <div class="card"><div class="k">周额度均用</div><div class="v" id="statWeekly">-</div></div>
+          <div class="card warn"><div class="k">额度告警</div><div class="v" id="statAlerts">-</div></div>
+        </section>
+
+        <section class="recommend-bar panel">
+          <div class="recommend-h">
+            <h2>推荐选号</h2>
+            <span class="hint" id="recommendNote">按周额度剩余</span>
+          </div>
+          <div id="recommendList" class="recommend-list"></div>
+        </section>
+
+        <div class="grid">
+          <div class="panel">
+            <h2>活跃站点</h2>
+            <div id="dashSite" class="dash-site hint">加载中…</div>
+          </div>
+          <div class="panel">
+            <h2>事件日志</h2>
+            <div id="events" class="events"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Accounts -->
+      <section class="view" id="view-accounts">
+        <div class="grid">
+          <div class="panel">
+            <div class="panel-h">
+              <h2>账号列表</h2>
+              <div class="filters">
+                <input id="q" placeholder="搜索邮箱 / 标签" />
+                <select id="statusFilter">
+                  <option value="">全部状态</option>
+                  <option value="active">active</option>
+                  <option value="error">error</option>
+                  <option value="unavailable">unavailable</option>
+                  <option value="unknown">unknown</option>
+                  <option value="disabled">disabled</option>
+                  <option value="removed">removed</option>
+                </select>
+                <select id="sortFilter" title="排序">
+                  <option value="remaining_desc">剩余额度高→低</option>
+                  <option value="usage_desc">已用额度高→低</option>
+                  <option value="remaining_asc">剩余额度低→高</option>
+                </select>
+                <button class="btn sm" id="btnReload">刷新</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>邮箱</th>
+                    <th>状态</th>
+                    <th>Access</th>
+                    <th>周额度</th>
+                    <th>站点同步</th>
+                    <th>累计</th>
+                    <th>近 1h</th>
+                    <th>密码</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody"></tbody>
+              </table>
+              <p class="hint" id="usageNote">用量 = 中转调用统计 + SuperGrok 官方周额度。</p>
+            </div>
+          </div>
+          <div class="side">
+            <div class="panel">
+              <h2>导入账号</h2>
+              <p class="hint">CSV 或 <code>email----password----proxy</code></p>
+              <textarea id="importText" rows="6" placeholder="user@mail.com----password"></textarea>
+              <div class="row">
+                <input id="defaultProxy" placeholder="默认代理（可选）" />
+                <button class="btn primary" id="btnImport">导入</button>
+              </div>
+              <div class="row">
+                <input type="file" id="fileImport" accept=".csv,.txt" />
+              </div>
+            </div>
+            <div class="panel">
+              <h2>添加 / 更新单号</h2>
+              <input id="oneEmail" placeholder="email" />
+              <input id="onePassword" type="password" placeholder="password" />
+              <input id="oneProxy" placeholder="proxy（可选）" />
+              <input id="oneLabel" placeholder="label（可选）" />
+              <button class="btn primary" id="btnAdd">保存</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Usage -->
+      <section class="view" id="view-usage">
+        <div class="panel">
+          <div class="panel-h">
+            <h2>周额度与推荐</h2>
+            <button class="btn sm primary" id="btnUsage2">立即拉取官方周额度</button>
+          </div>
+          <div id="usageDetail" class="hint">打开此页后自动展示…</div>
+          <div id="recommendList2" class="recommend-list" style="margin-top:14px"></div>
+        </div>
+      </section>
+
+      <!-- Sites -->
+      <section class="view" id="view-sites">
+        <div class="grid">
+          <div class="panel">
+            <div class="panel-h">
+              <h2>中转站点</h2>
+              <span class="hint">CPA / CLIProxy / 本地文件 / Webhook</span>
+            </div>
+            <div id="sitesList" class="sites-list"></div>
+          </div>
+          <div class="panel">
+            <h2 id="siteFormTitle">添加站点</h2>
+            <input type="hidden" id="siteEditId" value="" />
+            <label class="field">名称 <input id="siteName" placeholder="My Relay" /></label>
+            <label class="field">适配器
+              <select id="siteAdapter"></select>
+            </label>
+            <div id="siteFields"></div>
+            <label class="field">备注 <input id="siteNotes" placeholder="可选" /></label>
+            <label class="check"><input type="checkbox" id="siteDefault" /> 设为默认活跃站</label>
+            <label class="check"><input type="checkbox" id="siteEnabled" checked /> 启用</label>
+            <div class="row" style="margin-top:12px">
+              <button class="btn primary" id="btnSiteSave">保存站点</button>
+              <button class="btn" id="btnSiteReset">清空表单</button>
+            </div>
+            <p class="hint" id="siteFormMsg"></p>
+            <div class="adapter-help" id="adapterHelp"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Settings -->
+      <section class="view" id="view-settings">
+        <div class="grid">
+          <div class="panel">
+            <h2>运行设置</h2>
+            <label class="field">写入模式
+              <select id="setWriteMode">
+                <option value="default">仅默认活跃站</option>
+                <option value="all_enabled">所有启用站点（多站双写）</option>
+              </select>
+            </label>
+            <label class="field">告警 warn % <input id="setWarn" type="number" min="1" max="100" /></label>
+            <label class="field">告警 critical % <input id="setCrit" type="number" min="1" max="100" /></label>
+            <label class="check"><input type="checkbox" id="setNotify" /> macOS 桌面通知</label>
+            <button class="btn primary" id="btnSaveSettings" style="margin-top:12px">保存设置</button>
+            <p class="hint" id="setMsg"></p>
+            <div class="adapter-help" id="remintStatus" style="margin-top:12px"></div>
+          </div>
+          <div class="panel">
+            <h2>远程告警</h2>
+            <p class="hint">额度上升 / remint 熔断时推送。Token 仅写入本地，界面脱敏显示。</p>
+            <label class="field">Telegram Bot Token
+              <input id="setTgToken" type="password" placeholder="123456:ABC… 留空不改" autocomplete="off" />
+            </label>
+            <label class="field">Telegram Chat ID
+              <input id="setTgChat" placeholder="例如 123456789" />
+            </label>
+            <label class="field">Alert Webhook URL
+              <input id="setWebhook" placeholder="https://… 可选" />
+            </label>
+            <div class="row" style="margin-top:10px">
+              <button class="btn primary" id="btnSaveAlerts">保存告警通道</button>
+              <button class="btn" id="btnTestNotify">发送测试</button>
+            </div>
+            <p class="hint" id="alertMsg"></p>
+          </div>
+          <div class="panel">
+            <h2>备份</h2>
+            <p class="hint" id="backupStatus">自动备份 SQLite + auth_cache 到 data/backups/</p>
+            <div class="row" style="margin-top:10px">
+              <button class="btn primary" id="btnBackupNow">立即备份</button>
+              <button class="btn" id="btnRemintReset">清除 remint 熔断</button>
+            </div>
+            <div id="backupList" class="hint" style="margin-top:12px"></div>
+          </div>
+          <div class="panel">
+            <h2>导出 / 导入</h2>
+            <p class="hint">导出配置给别人复用，或迁移到新机器。默认脱敏密钥。</p>
+            <label class="check"><input type="checkbox" id="expSecrets" /> 包含站点密钥</label>
+            <label class="check"><input type="checkbox" id="expPasswords" /> 包含账号密码</label>
+            <div class="row" style="margin-top:12px">
+              <button class="btn primary" id="btnExport">导出 JSON</button>
+            </div>
+            <textarea id="importBundle" rows="6" placeholder="粘贴导出的 JSON 以导入站点/账号" style="margin-top:14px"></textarea>
+            <button class="btn" id="btnImportBundle">导入 Bundle</button>
+            <p class="hint" id="bundleMsg"></p>
+          </div>
+          <div class="panel">
+            <h2>关于</h2>
+            <p class="hint" id="aboutText">Grok Credential Manager — 可接入任意兼容中转站的本地账号池。</p>
+            <p class="hint" style="margin-top:10px">适配器文档见仓库 <code>docs/ADAPTERS.md</code>。Docker：<code>docker compose up</code>。</p>
+          </div>
+        </div>
+      </section>
+
+      <footer class="foot">
+        <span id="cpaBase"></span>
+        <span id="msg" class="msg"></span>
+      </footer>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

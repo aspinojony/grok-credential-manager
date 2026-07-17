@@ -1,0 +1,58 @@
+# ── Secrets & local config ──────────────────────────────────────────
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*.json
+secrets/
+
+# ── Python ──────────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# ── Runtime data (SQLite, tokens, backups, logs) ────────────────────
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+auth_cache/
+backups/
+export/
+
+# ── OS / IDE ────────────────────────────────────────────────────────
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ── Logs & temp ─────────────────────────────────────────────────────
+*.log
+logs/
+tmp/
+temp/
+.cache/
