@@ -218,13 +218,9 @@ def parse_weekly_credits_response(body: bytes) -> dict[str, Any]:
     }
 
 
-def fetch_weekly_credits(access_token: str, *, timeout: float = 25.0) -> dict[str, Any]:
-    """Call official weekly credits endpoint with Bearer OAuth token."""
-    token = (access_token or "").strip()
-    if not token:
-        raise ValueError("access_token required")
-    headers = {
-        "Authorization": f"Bearer {token}",
+def _quota_headers(access_token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/grpc-web+proto",
         "Accept": "*/*",
         "Origin": GROK_BASE,
@@ -236,13 +232,43 @@ def fetch_weekly_credits(access_token: str, *, timeout: float = 25.0) -> dict[st
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         ),
     }
-    # empty protobuf message framed as gRPC-Web data frame
-    body = bytes([0, 0, 0, 0, 0])
-    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-        response = client.post(WEEKLY_ENDPOINT, content=body, headers=headers)
+
+
+# empty protobuf message framed as gRPC-Web data frame
+_EMPTY_GRPC_WEB_BODY = bytes([0, 0, 0, 0, 0])
+
+
+def fetch_weekly_credits_with_client(
+    client: httpx.Client,
+    access_token: str,
+) -> dict[str, Any]:
+    """Call weekly credits endpoint using a shared httpx client (thread-safe)."""
+    token = (access_token or "").strip()
+    if not token:
+        raise ValueError("access_token required")
+    response = client.post(
+        WEEKLY_ENDPOINT,
+        content=_EMPTY_GRPC_WEB_BODY,
+        headers=_quota_headers(token),
+    )
     if response.status_code == 401:
         raise ValueError("unauthorized (access token expired or invalid)")
     if response.status_code < 200 or response.status_code >= 300:
         snippet = (response.text or "")[:200]
         raise ValueError(f"weekly credits HTTP {response.status_code}: {snippet}")
     return parse_weekly_credits_response(response.content)
+
+
+def fetch_weekly_credits(access_token: str, *, timeout: float = 20.0) -> dict[str, Any]:
+    """Call official weekly credits endpoint with Bearer OAuth token."""
+    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+        return fetch_weekly_credits_with_client(client, access_token)
+
+
+def make_quota_http_client(*, timeout: float = 20.0) -> httpx.Client:
+    """Shared client for parallel weekly-quota pulls."""
+    return httpx.Client(
+        timeout=timeout,
+        follow_redirects=True,
+        limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+    )

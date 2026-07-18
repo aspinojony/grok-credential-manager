@@ -12,18 +12,52 @@ const state = {
 };
 
 const VIEW_META = {
-  dashboard: { title: "总览", sub: "账号健康 · 中转同步 · 周额度" },
-  accounts: { title: "账号池", sub: "导入 · Mint · 续期 · 多站同步" },
-  usage: { title: "用量 / 推荐", sub: "官方周额度 · 选号推荐 · 告警" },
-  sites: { title: "中转站点", sub: "切换 CPA / CLIProxy / 本地 / Webhook" },
-  settings: { title: "设置", sub: "写入模式 · 告警 · 导出导入" },
+  dashboard: {
+    title: "总览",
+    sub: "账号健康 · 中转同步 · 周额度",
+    eyebrow: "CONTROL DECK",
+  },
+  accounts: {
+    title: "账号池",
+    sub: "导入 · Mint · 续期 · 类型识别 · 多站同步",
+    eyebrow: "ACCOUNT POOL",
+  },
+  usage: {
+    title: "用量 / 推荐",
+    sub: "官方周额度 · 选号推荐 · 告警",
+    eyebrow: "QUOTA & PICK",
+  },
+  sites: {
+    title: "中转站点",
+    sub: "切换 CPA / CLIProxy / 本地 / Webhook",
+    eyebrow: "RELAY SITES",
+  },
+  settings: {
+    title: "设置",
+    sub: "写入模式 · 告警 · 导出导入",
+    eyebrow: "SETTINGS",
+  },
 };
 
+let _toastTimer = null;
 function msg(t, isErr = false) {
   const el = $("msg");
-  if (!el) return;
-  el.textContent = t || "";
-  el.style.color = isErr ? "#fca5a5" : "#93c5fd";
+  if (el) {
+    el.textContent = t || "";
+    el.style.color = isErr ? "#fca5a5" : "#7dd3fc";
+  }
+  const toast = $("toast");
+  if (!toast) return;
+  if (!t) {
+    toast.className = "toast hidden";
+    return;
+  }
+  toast.textContent = t;
+  toast.className = "toast" + (isErr ? " err" : " ok");
+  if (_toastTimer) clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => {
+    toast.classList.add("hidden");
+  }, 4200);
 }
 
 function escapeHtml(s) {
@@ -81,7 +115,33 @@ function remainText(exp) {
 
 function badge(status) {
   const s = status || "unknown";
-  return `<span class="badge ${s}">${s}</span>`;
+  const label =
+    {
+      exhausted: "额度耗尽",
+      unavailable: "不可用",
+      active: "active",
+      error: "error",
+      dead: "dead",
+    }[s] || s;
+  return `<span class="badge ${escapeHtml(s)}">${escapeHtml(label)}</span>`;
+}
+
+function typeBadge(a, compact = false) {
+  const t = String(a?.account_type || "").toLowerCase() || "unknown";
+  const label =
+    a?.account_type_label ||
+    ({ supergrok: "SuperGrok", free: "Free", team: "Team", unknown: "未知" }[t] || t);
+  const short =
+    { SuperGrok: "SG", Free: "Free", Team: "Team", 未知: "?" }[label] || label;
+  const show = compact ? short : label;
+  const tier = a?.account_tier ? ` T${escapeHtml(String(a.account_tier))}` : "";
+  const detail = a?.account_type_detail || "";
+  const title = detail
+    ? escapeHtml(detail)
+    : "来自 JWT tier / scope 推断";
+  return `<span class="type-chip type-${escapeHtml(t)}" title="${title}"><i></i>${escapeHtml(
+    show
+  )}${tier}</span>`;
 }
 
 function sparkHtml(buckets) {
@@ -217,6 +277,7 @@ function switchView(name) {
   const meta = VIEW_META[name] || VIEW_META.dashboard;
   if ($("viewTitle")) $("viewTitle").textContent = meta.title;
   if ($("viewSub")) $("viewSub").textContent = meta.sub;
+  if ($("viewEyebrow")) $("viewEyebrow").textContent = meta.eyebrow || "GCM";
   if (name === "sites") loadSites().catch((e) => msg(e.message, true));
   if (name === "settings") loadSettings().catch((e) => msg(e.message, true));
   if (name === "usage") loadUsageView().catch((e) => msg(e.message, true));
@@ -384,6 +445,10 @@ async function loadOverview() {
   if ($("statActive")) $("statActive").textContent = o.local?.active ?? "-";
   if ($("statDead")) $("statDead").textContent = o.local?.dead ?? "-";
   if ($("statRemote")) $("statRemote").textContent = o.remote_error ? "ERR" : o.remote_files ?? "-";
+  const byType = o.by_type || {};
+  if ($("statTypeSG")) $("statTypeSG").textContent = byType.supergrok ?? 0;
+  if ($("statTypeFree")) $("statTypeFree").textContent = byType.free ?? 0;
+  if ($("statTypeTeam")) $("statTypeTeam").textContent = byType.team ?? 0;
   if (o.active_site) {
     state.activeSite = o.active_site;
     updateActiveSiteLabel();
@@ -451,8 +516,10 @@ function renderRecommendList(boxId, data) {
       const cls = ["rec-chip", isBest ? "best" : "", it.eligible ? "" : "muted"]
         .filter(Boolean)
         .join(" ");
+      const typeHtml = typeBadge(it, true);
       return `<div class="${cls}" title="${escapeHtml(it.reason || "")}">
       ${isBest ? '<span class="tag">首选</span>' : ""}
+      ${typeHtml}
       <span>${escapeHtml(it.email)}</span>
       <span class="pct">剩 ${rem} · 用 ${used}</span>
     </div>`;
@@ -525,6 +592,22 @@ async function loadUsageView() {
   }
 }
 
+function applyTypeStats(items) {
+  const list = Array.isArray(items) ? items : [];
+  let sg = 0,
+    free = 0,
+    team = 0;
+  for (const a of list) {
+    const t = String(a.account_type || "").toLowerCase();
+    if (t === "supergrok") sg += 1;
+    else if (t === "team") team += 1;
+    else if (t === "free") free += 1;
+  }
+  if ($("statTypeSG")) $("statTypeSG").textContent = String(sg);
+  if ($("statTypeFree")) $("statTypeFree").textContent = String(free);
+  if ($("statTypeTeam")) $("statTypeTeam").textContent = String(team);
+}
+
 async function loadAccounts() {
   if (!$("tbody")) return;
   const q = ($("q") && $("q").value.trim()) || "";
@@ -548,6 +631,7 @@ async function loadAccounts() {
   const bestEmail = usageData.recommend?.best?.email;
 
   let accountItems = data.items || [];
+  applyTypeStats(accountItems);
   const usageOrder = (usageData.items || []).map((u) => u.email).filter(Boolean);
   if (usageOrder.length) {
     const rank = Object.fromEntries(usageOrder.map((e, i) => [e, i]));
@@ -582,9 +666,14 @@ async function loadAccounts() {
         : "";
     tr.innerHTML = `
       <td>
-        <div>${escapeHtml(a.email)}${bestTag}</div>
+        <div class="email-line">
+          <span class="email-text">${escapeHtml(a.email)}</span>
+          ${typeBadge(a)}
+          ${bestTag}
+        </div>
         <div style="color:#93a0b8;font-size:11px">${escapeHtml(a.label || a.cpa_name || "")}</div>
       </td>
+      <td>${typeBadge(a)}</td>
       <td>${badge(a.status)}</td>
       <td>${remainText(a.access_exp)}</td>
       <td class="usage-cell">${weeklyBarHtml(weekly, thresholds)}</td>
@@ -604,6 +693,21 @@ async function loadAccounts() {
       </td>
     `;
     tbody.appendChild(tr);
+  }
+}
+
+async function classifyTypes() {
+  const note = $("typeClassifyMsg");
+  msg("识别账号类型中…");
+  try {
+    const r = await api("/api/accounts/classify-types", { method: "POST" });
+    const line = `类型识别 ok ${r.ok ?? 0} · fail ${r.fail ?? 0} · 跳过 ${r.skipped ?? 0}`;
+    msg(line);
+    if (note) note.textContent = line;
+    await loadAccounts();
+  } catch (e) {
+    msg(String(e.message || e), true);
+    if (note) note.textContent = String(e.message || e);
   }
 }
 
@@ -1046,11 +1150,31 @@ async function syncCpa() {
 }
 
 async function refreshUsage() {
-  msg("刷新用量 + 官方周额度中…");
+  // Weekly quota only — do NOT pull full CPA sync here (that is btnSync).
+  msg("拉取官方周额度中…");
   try {
-    await loadUsage(true, true);
+    const r = await api("/api/usage/weekly?force=true", { method: "POST" });
+    const sync = r.sync || {};
+    const usage = r.usage || r;
+    applyUsageTotals(usage);
+    if (document.querySelector(".nav-item.active")?.dataset?.view === "usage") {
+      // re-render usage page from returned payload without a second network hop when possible
+      try {
+        await loadUsageView();
+      } catch (_) {
+        /* ignore */
+      }
+    }
     await loadAccounts();
-    msg("用量与周额度已更新");
+    await loadOverview().catch(() => {});
+    const ms = sync.elapsed_ms != null ? `${sync.elapsed_ms}ms` : "";
+    const parts = [
+      `周额度 ok ${sync.ok ?? 0}`,
+      `fail ${sync.fail ?? 0}`,
+      sync.skipped ? `跳过 ${sync.skipped}` : "",
+      ms,
+    ].filter(Boolean);
+    msg(parts.join(" · "));
   } catch (e) {
     msg(String(e.message || e), true);
   }
@@ -1115,6 +1239,78 @@ async function doImport() {
   }
 }
 
+async function doAuthJsonImport() {
+  const note = $("authJsonMsg");
+  try {
+    const text = ($("authJsonText") && $("authJsonText").value.trim()) || "";
+    if (!text) {
+      msg("请粘贴 Auth JSON，或使用下方多文件选择", true);
+      return;
+    }
+    const r = await api("/api/import/auth-json", {
+      method: "POST",
+      body: JSON.stringify({
+        text,
+        password: $("authJsonPassword")?.value || "",
+        proxy: $("authJsonProxy")?.value || "",
+        upload: !!($("authJsonUpload") && $("authJsonUpload").checked),
+        label: "from-auth-json",
+      }),
+    });
+    const line =
+      `Auth JSON +${r.imported || 0} 更新 ${r.updated || 0} 上传 ${r.uploaded || 0}` +
+      (r.errors?.length ? ` · 错误 ${r.errors.length}` : "");
+    msg(line, !!(r.errors && r.errors.length && !(r.imported || r.updated)));
+    if (note) {
+      note.textContent =
+        line +
+        (r.errors?.length ? `\n${r.errors.slice(0, 5).join("\n")}` : "");
+    }
+    if ($("authJsonText")) $("authJsonText").value = "";
+    await reload();
+  } catch (e) {
+    msg(String(e.message || e), true);
+    if (note) note.textContent = String(e.message || e);
+  }
+}
+
+async function doAuthJsonFiles(fileList) {
+  const note = $("authJsonMsg");
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  try {
+    const fd = new FormData();
+    for (const f of files) fd.append("files", f);
+    // FastAPI bool query/form: send as form fields
+    fd.append("password", $("authJsonPassword")?.value || "");
+    fd.append("proxy", $("authJsonProxy")?.value || "");
+    fd.append("label", "from-auth-json");
+    fd.append("upload", ($("authJsonUpload") && $("authJsonUpload").checked) ? "true" : "false");
+    const headers = {};
+    if (getToken()) headers["X-Panel-Token"] = getToken();
+    const res = await fetch("/api/import/auth-json/files", {
+      method: "POST",
+      body: fd,
+      headers,
+    });
+    const r = await res.json();
+    if (!res.ok) throw new Error(r.detail || "auth-json import failed");
+    const line =
+      `Auth JSON 文件 +${r.imported || 0} 更新 ${r.updated || 0} 上传 ${r.uploaded || 0}` +
+      (r.errors?.length ? ` · 错误 ${r.errors.length}` : "");
+    msg(line, !!(r.errors && r.errors.length && !(r.imported || r.updated)));
+    if (note) {
+      note.textContent =
+        line +
+        (r.errors?.length ? `\n${r.errors.slice(0, 5).join("\n")}` : "");
+    }
+    await reload();
+  } catch (e) {
+    msg(String(e.message || e), true);
+    if (note) note.textContent = String(e.message || e);
+  }
+}
+
 async function addOne() {
   try {
     await api("/api/accounts", {
@@ -1161,6 +1357,15 @@ function bind() {
   if ($("btnRefreshAll")) $("btnRefreshAll").onclick = refreshAll;
   if ($("btnMintBatch")) $("btnMintBatch").onclick = mintBatch;
   if ($("btnImport")) $("btnImport").onclick = doImport;
+  if ($("btnClassifyTypes")) $("btnClassifyTypes").onclick = classifyTypes;
+  if ($("btnAuthJsonImport")) $("btnAuthJsonImport").onclick = doAuthJsonImport;
+  if ($("fileAuthJson")) {
+    $("fileAuthJson").onchange = async (e) => {
+      const list = e.target.files;
+      await doAuthJsonFiles(list);
+      e.target.value = "";
+    };
+  }
   if ($("btnAdd")) $("btnAdd").onclick = addOne;
   if ($("q")) $("q").onkeydown = (e) => {
     if (e.key === "Enter") loadAccounts();

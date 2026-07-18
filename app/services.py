@@ -17,9 +17,24 @@ from .adapters.base import AdapterError
 from .config import get_settings
 from .cpa_client import CpaClient, CpaError
 from .db import create_job, finish_job, get_kv, log_event, set_kv
-from .notify import clear_alert_level_if_recovered, maybe_notify_alerts
-from .token_ops import access_meta, credential_name, refresh_xai_tokens
-from .weekly_quota import fetch_weekly_credits
+from .notify import (
+    clear_alert_level_if_recovered,
+    format_free_quota_exhausted,
+    format_free_quota_reenabled,
+    maybe_notify_alerts,
+    send_formatted,
+)
+from .quota_errors import (
+    FREE_QUOTA_HOLD_SEC,
+    exhausted_summary,
+    is_free_usage_exhausted,
+)
+from .token_ops import access_meta, classify_account_type, credential_name, refresh_xai_tokens
+from .weekly_quota import (
+    fetch_weekly_credits,
+    fetch_weekly_credits_with_client,
+    make_quota_http_client,
+)
 
 _mint_lock = threading.Lock()
 
@@ -29,6 +44,11 @@ def save_auth_cache(email: str, payload: dict[str, Any]) -> Path:
     name = credential_name(email)
     path = settings.auth_cache_dir / name
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    # Keep account_type in sync whenever auth cache is written
+    try:
+        apply_account_type_from_payload(email, payload)
+    except Exception:
+        pass
     return path
 
 
@@ -40,6 +60,304 @@ def load_auth_cache(email: str) -> dict[str, Any] | None:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+def apply_account_type_from_payload(
+    email: str,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Classify and persist account type fields for one email."""
+    email = (email or "").strip().lower()
+    payload = payload if isinstance(payload, dict) else load_auth_cache(email)
+    info = classify_account_type(payload)
+    if email and acct.get_account(email):
+        acct.update_account_fields(
+            email,
+            account_type=str(info.get("account_type") or "unknown"),
+            account_tier=str(info.get("account_tier") or ""),
+            account_scopes=str(info.get("account_scopes") or "")[:500],
+            account_type_detail=str(info.get("account_type_detail") or "")[:300],
+            account_type_synced_at=_now(),
+        )
+    return {"email": email, **info}
+
+
+def classify_all_account_types(*, only_enabled: bool = True) -> dict[str, Any]:
+    """Recompute account types for all accounts that have auth_cache."""
+    ok = 0
+    fail = 0
+    skipped = 0
+    items: list[dict[str, Any]] = []
+    rows = acct.list_accounts(enabled=True if only_enabled else None)
+    for row in rows:
+        email = str(row.get("email") or "")
+        payload = load_auth_cache(email)
+        if not payload:
+            skipped += 1
+            items.append({"email": email, "ok": False, "skipped": True, "error": "no auth cache"})
+            continue
+        try:
+            info = apply_account_type_from_payload(email, payload)
+            ok += 1
+            items.append({"email": email, "ok": True, **info})
+        except Exception as exc:
+            fail += 1
+            items.append({"email": email, "ok": False, "error": str(exc)})
+    log_event(
+        f"account type classify ok={ok} fail={fail} skipped={skipped}",
+        source="account-type",
+    )
+    return {"ok": ok, "fail": fail, "skipped": skipped, "items": items}
+
+
+def _extract_email_from_auth_payload(payload: dict[str, Any], filename: str = "") -> str:
+    """Best-effort email from xAI / CLIProxy auth JSON or filename."""
+    for key in ("email", "account", "user", "username", "mail"):
+        val = payload.get(key)
+        if isinstance(val, str) and "@" in val:
+            return val.strip().lower()
+    # nested
+    for nest_key in ("user", "profile", "account", "data"):
+        nest = payload.get(nest_key)
+        if isinstance(nest, dict):
+            for key in ("email", "account", "user"):
+                val = nest.get(key)
+                if isinstance(val, str) and "@" in val:
+                    return val.strip().lower()
+    name = Path(filename or "").name
+    # xai-user@domain.json or user@domain.json
+    if name.lower().endswith(".json"):
+        stem = name[:-5]
+        if stem.lower().startswith("xai-"):
+            stem = stem[4:]
+        if "@" in stem:
+            return stem.strip().lower()
+    return ""
+
+
+def _normalize_auth_payload(payload: dict[str, Any], *, email: str = "") -> dict[str, Any]:
+    """Normalize register / CLIProxy xAI JSON into GCM auth_cache shape."""
+    out = dict(payload)
+    email = (email or _extract_email_from_auth_payload(out) or "").strip().lower()
+    if email:
+        out["email"] = email
+    # map common alternate keys
+    if not out.get("access_token"):
+        for k in ("accessToken", "token", "id_token"):
+            if out.get(k) and k != "id_token":
+                out["access_token"] = out[k]
+                break
+    if not out.get("refresh_token"):
+        for k in ("refreshToken", "refresh"):
+            if out.get(k):
+                out["refresh_token"] = out[k]
+                break
+    if not out.get("type"):
+        out["type"] = "xai"
+    if not out.get("auth_kind"):
+        out["auth_kind"] = "oauth"
+    return out
+
+
+def import_auth_json_items(
+    items: list[dict[str, Any]],
+    *,
+    password: str = "",
+    proxy: str = "",
+    label: str = "",
+    upload: bool = True,
+    site_id: int | None = None,
+) -> dict[str, Any]:
+    """Import pre-minted xAI auth JSON (from register machine / cpa_auths).
+
+    Each item: ``{"payload": dict, "filename": str?}`` or a raw payload dict.
+    Creates/updates local account row, writes auth_cache, optionally uploads
+    to the default (or given) relay site.
+    """
+    imported = 0
+    updated = 0
+    uploaded = 0
+    skipped = 0
+    errors: list[str] = []
+    results: list[dict[str, Any]] = []
+
+    for raw in items or []:
+        filename = ""
+        if isinstance(raw, dict) and "payload" in raw and isinstance(raw.get("payload"), dict):
+            payload_in = raw["payload"]
+            filename = str(raw.get("filename") or raw.get("name") or "")
+        elif isinstance(raw, dict):
+            payload_in = raw
+            filename = str(raw.get("_filename") or "")
+        else:
+            errors.append("invalid item (not an object)")
+            skipped += 1
+            continue
+
+        try:
+            payload = _normalize_auth_payload(payload_in, email="")
+            email = (payload.get("email") or _extract_email_from_auth_payload(payload, filename) or "").strip().lower()
+            if not email or "@" not in email:
+                raise ValueError(f"cannot determine email from JSON ({filename or 'paste'})")
+            payload["email"] = email
+            if not payload.get("access_token") and not payload.get("refresh_token"):
+                raise ValueError(f"{email}: missing access_token and refresh_token")
+
+            before = acct.get_account(email)
+            # keep existing password if import doesn't provide one
+            existing_pwd = (before or {}).get("password") or ""
+            acct.upsert_account(
+                email,
+                password if password else existing_pwd,
+                proxy=proxy if proxy else ((before or {}).get("proxy") or ""),
+                label=label or ((before or {}).get("label") or "from-auth-json"),
+            )
+            if before:
+                updated += 1
+            else:
+                imported += 1
+
+            save_auth_cache(email, payload)
+            meta = access_meta(payload["access_token"]) if payload.get("access_token") else {}
+            acct.update_account_fields(
+                email,
+                cpa_name=credential_name(email),
+                status="active",
+                has_refresh=1 if payload.get("refresh_token") else 0,
+                access_exp=int(meta.get("exp") or 0),
+                last_refresh_at=str(payload.get("last_refresh") or _now()),
+                last_error="",
+                cpa_unavailable=0,
+            )
+
+            upload_info: dict[str, Any] | None = None
+            if upload:
+                try:
+                    upload_info = upload_account_to_cpa(email, payload, site_id=site_id)
+                    uploaded += 1
+                except Exception as exc:
+                    errors.append(f"{email}: upload failed: {exc}")
+                    upload_info = {"ok": False, "error": str(exc)}
+
+            results.append(
+                {
+                    "email": email,
+                    "ok": True,
+                    "access_exp": meta.get("exp"),
+                    "remain": meta.get("remain"),
+                    "uploaded": bool(upload_info and (upload_info.get("sites") or upload_info.get("ok") is not False)),
+                    "upload": upload_info,
+                }
+            )
+        except Exception as exc:
+            errors.append(str(exc))
+            skipped += 1
+            results.append({"ok": False, "error": str(exc), "filename": filename})
+
+    log_event(
+        f"auth-json import imported={imported} updated={updated} uploaded={uploaded} errors={len(errors)}",
+        source="import-auth",
+    )
+    return {
+        "imported": imported,
+        "updated": updated,
+        "uploaded": uploaded,
+        "skipped": skipped,
+        "errors": errors,
+        "results": results,
+    }
+
+
+def import_auth_json_text(
+    text: str,
+    *,
+    password: str = "",
+    proxy: str = "",
+    label: str = "",
+    upload: bool = True,
+    site_id: int | None = None,
+) -> dict[str, Any]:
+    """Parse pasted JSON (object, array, or NDJSON) into auth import."""
+    text = (text or "").strip()
+    if not text:
+        return {
+            "imported": 0,
+            "updated": 0,
+            "uploaded": 0,
+            "skipped": 0,
+            "errors": ["empty input"],
+            "results": [],
+        }
+
+    items: list[dict[str, Any]] = []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            for el in parsed:
+                if isinstance(el, dict):
+                    items.append(el)
+                else:
+                    items.append({"_error": "non-object in array"})
+        elif isinstance(parsed, dict):
+            # possibly {"files":[...]} wrapper
+            if isinstance(parsed.get("files"), list):
+                for el in parsed["files"]:
+                    if isinstance(el, dict):
+                        items.append(el)
+            else:
+                items.append(parsed)
+        else:
+            return {
+                "imported": 0,
+                "updated": 0,
+                "uploaded": 0,
+                "skipped": 1,
+                "errors": ["JSON root must be object or array"],
+                "results": [],
+            }
+    except json.JSONDecodeError:
+        # try NDJSON
+        for i, line in enumerate(text.splitlines(), 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    items.append(obj)
+                else:
+                    items.append({"_error": f"line {i}: not an object"})
+            except json.JSONDecodeError as exc:
+                return {
+                    "imported": 0,
+                    "updated": 0,
+                    "uploaded": 0,
+                    "skipped": 1,
+                    "errors": [f"invalid JSON: {exc}"],
+                    "results": [],
+                }
+
+    # filter accidental error markers
+    clean: list[dict[str, Any]] = []
+    errors_pre: list[str] = []
+    for it in items:
+        if "_error" in it and len(it) == 1:
+            errors_pre.append(str(it["_error"]))
+            continue
+        clean.append(it)
+
+    result = import_auth_json_items(
+        clean,
+        password=password,
+        proxy=proxy,
+        label=label,
+        upload=upload,
+        site_id=site_id,
+    )
+    if errors_pre:
+        result["errors"] = errors_pre + list(result.get("errors") or [])
+        result["skipped"] = int(result.get("skipped") or 0) + len(errors_pre)
+    return result
 
 
 def import_accounts_text(text: str, default_proxy: str = "") -> dict[str, Any]:
@@ -165,6 +483,196 @@ def _target_sites(site_id: int | None = None, *, all_enabled: bool | None = None
     return [raw] if raw else []
 
 
+def handle_free_quota_exhausted(email: str, *, detail: str = "") -> dict[str, Any]:
+    """On free-usage-exhausted: hold remint, auto-disable, Telegram once.
+
+    Remint/login cannot refill free rolling limits — disable so scheduling
+    switches to SuperGrok / other accounts until the hold expires.
+    """
+    import time as _t
+
+    email = (email or "").strip().lower()
+    if not email:
+        return {"ok": False, "error": "no email"}
+
+    now_ts = int(_t.time())
+    hold_key = f"quota_hold:{email}"
+    disabled_key = f"quota_auto_disabled:{email}"
+    notified_key = f"quota_exhausted_notified:{email}"
+    prev_hold = int(get_kv(hold_key, "0") or "0")
+    until = now_ts + int(FREE_QUOTA_HOLD_SEC)
+    newly = prev_hold <= now_ts
+
+    if newly:
+        set_kv(hold_key, str(until))
+    else:
+        set_kv(hold_key, str(max(prev_hold, until)))
+        until = max(prev_hold, until)
+
+    row = acct.get_account(email) or {}
+    was_enabled = bool(row.get("enabled", 1))
+    auto_disabled = False
+    if was_enabled:
+        acct.update_account_fields(
+            email,
+            enabled=False,
+            status="exhausted",
+            last_error=(detail or exhausted_summary(detail) or "free usage exhausted")[:500],
+        )
+        set_kv(disabled_key, "1")
+        set_kv(f"quota_auto_disabled_at:{email}", str(now_ts))
+        auto_disabled = True
+    else:
+        # keep exhausted label even if already disabled
+        acct.update_account_fields(
+            email,
+            status="exhausted",
+            last_error=(detail or row.get("last_error") or "free usage exhausted")[:500],
+        )
+        if get_kv(disabled_key, "") != "1":
+            # manually disabled before — don't auto re-enable later
+            set_kv(disabled_key, "0")
+
+    hold_hours = max(1, int(FREE_QUOTA_HOLD_SEC / 3600))
+    notified = False
+    if newly or get_kv(notified_key, "") != "1":
+        try:
+            send_formatted(
+                format_free_quota_exhausted(
+                    email=email,
+                    detail=detail[:240],
+                    hold_hours=hold_hours,
+                    auto_disabled=auto_disabled or was_enabled,
+                ),
+                email=email,
+            )
+            set_kv(notified_key, "1")
+            notified = True
+        except Exception as exc:
+            log_event(
+                f"free quota notify failed: {exc}",
+                level="warn",
+                source="quota-hold",
+                email=email,
+            )
+
+    if newly or auto_disabled:
+        log_event(
+            f"free quota exhausted; disabled={auto_disabled} hold={FREE_QUOTA_HOLD_SEC}s "
+            f"— {(detail or '')[:100]}",
+            level="warn",
+            source="quota-hold",
+            email=email,
+        )
+
+    return {
+        "ok": True,
+        "email": email,
+        "newly": newly,
+        "auto_disabled": auto_disabled,
+        "notified": notified,
+        "hold_until": until,
+    }
+
+
+def clear_free_quota_hold_if_recovered(email: str) -> dict[str, Any]:
+    """When relay no longer reports free-usage-exhausted, clear hold flags.
+
+    Does not force-enable: re-enable is handled by process_free_quota_reenables
+    after the hold window, or immediately if hold already expired.
+    """
+    email = (email or "").strip().lower()
+    if not email:
+        return {"ok": False}
+    prev = get_kv(f"quota_hold:{email}", "")
+    if prev and prev not in ("", "0"):
+        # Keep hold until wall-clock expiry so we don't thrash enable/disable
+        # within the same 24h window if relay flaps. Only clear notify flag
+        # so a future exhaust can notify again after recovery period.
+        pass
+    # Allow a future exhaust event to notify again once status is healthy
+    if get_kv(f"quota_exhausted_notified:{email}", "") == "1":
+        # only clear notify latch when hold expired
+        import time as _t
+
+        hold_until = int(get_kv(f"quota_hold:{email}", "0") or "0")
+        if hold_until <= int(_t.time()):
+            set_kv(f"quota_exhausted_notified:{email}", "0")
+            set_kv(f"quota_hold:{email}", "0")
+            log_event(
+                "free quota hold cleared (relay recovered + window elapsed)",
+                level="info",
+                source="quota-hold",
+                email=email,
+            )
+            return {"ok": True, "cleared": True}
+    return {"ok": True, "cleared": False}
+
+
+def process_free_quota_reenables() -> dict[str, Any]:
+    """Re-enable accounts auto-disabled for free-quota after hold expires.
+
+    Only re-enables if we set ``quota_auto_disabled:{email}=1`` ourselves
+    (manual disable is left alone).
+    """
+    import time as _t
+
+    now_ts = int(_t.time())
+    reenabled: list[str] = []
+    skipped: list[str] = []
+    rows = acct.list_accounts(enabled=None) or []
+    for row in rows:
+        email = str(row.get("email") or "").strip().lower()
+        if not email:
+            continue
+        auto = get_kv(f"quota_auto_disabled:{email}", "") == "1"
+        if not auto:
+            continue
+        hold_until = int(get_kv(f"quota_hold:{email}", "0") or "0")
+        if hold_until > now_ts:
+            skipped.append(email)
+            continue
+        # Hold expired → re-enable
+        acct.update_account_fields(
+            email,
+            enabled=True,
+            status="active" if str(row.get("status")) == "exhausted" else row.get("status") or "unknown",
+            last_error="",
+        )
+        set_kv(f"quota_auto_disabled:{email}", "0")
+        set_kv(f"quota_hold:{email}", "0")
+        set_kv(f"quota_exhausted_notified:{email}", "0")
+        reenabled.append(email)
+        log_event(
+            "free quota hold expired; auto re-enabled",
+            level="info",
+            source="quota-hold",
+            email=email,
+        )
+        try:
+            send_formatted(
+                format_free_quota_reenabled(
+                    email=email,
+                    reason="免费额度冷却结束（约 24h 滚动窗口）",
+                ),
+                email=email,
+            )
+        except Exception as exc:
+            log_event(
+                f"re-enable notify failed: {exc}",
+                level="warn",
+                source="quota-hold",
+                email=email,
+            )
+
+    if reenabled:
+        log_event(
+            f"free quota re-enabled count={len(reenabled)}",
+            source="quota-hold",
+        )
+    return {"reenabled": reenabled, "waiting": skipped, "count": len(reenabled)}
+
+
 def sync_from_cpa(site_id: int | None = None) -> dict[str, Any]:
     """Pull remote auth-files status from a site into local DB (+ cache payloads)."""
     try:
@@ -188,7 +696,12 @@ def sync_from_cpa(site_id: int | None = None) -> dict[str, Any]:
             continue
         seen += 1
         status = str(f.get("status") or "unknown")
-        if f.get("unavailable"):
+        status_message = str(f.get("status_message") or "")
+        quota_exhausted = is_free_usage_exhausted(status_message)
+        if quota_exhausted:
+            # Free-tier rolling limit — not an auth failure; do not treat as remint target.
+            status = "exhausted"
+        elif f.get("unavailable"):
             status = "unavailable"
         elif f.get("disabled"):
             status = "disabled"
@@ -213,6 +726,11 @@ def sync_from_cpa(site_id: int | None = None) -> dict[str, Any]:
             log_event(f"download failed: {exc}", level="warn", source="sync", email=email)
 
         usage = summarize_recent_requests(f.get("recent_requests"))
+        last_error = (
+            exhausted_summary(status_message)[:500]
+            if quota_exhausted
+            else status_message[:500]
+        )
         acct.update_account_fields(
             email,
             cpa_name=name or credential_name(email),
@@ -220,12 +738,12 @@ def sync_from_cpa(site_id: int | None = None) -> dict[str, Any]:
             cpa_status=str(f.get("status") or ""),
             cpa_success=int(f.get("success") or 0),
             cpa_failed=int(f.get("failed") or 0),
-            cpa_unavailable=1 if f.get("unavailable") else 0,
+            cpa_unavailable=1 if (f.get("unavailable") or quota_exhausted) else 0,
             has_refresh=has_refresh or int((acct.get_account(email) or {}).get("has_refresh") or 0),
             access_exp=access_exp or int((acct.get_account(email) or {}).get("access_exp") or 0),
             last_refresh_at=last_refresh or "",
             last_health_at=_now(),
-            last_error=str(f.get("status_message") or "")[:500],
+            last_error=last_error,
             usage_success_1h=usage["success_1h"],
             usage_failed_1h=usage["failed_1h"],
             usage_success_window=usage["success_window"],
@@ -233,6 +751,21 @@ def sync_from_cpa(site_id: int | None = None) -> dict[str, Any]:
             usage_recent_json=json.dumps(usage["recent_requests"], ensure_ascii=False),
             usage_updated_at=_now(),
         )
+        if quota_exhausted:
+            try:
+                handle_free_quota_exhausted(email, detail=last_error)
+            except Exception as exc:
+                log_event(
+                    f"free quota handle failed: {exc}",
+                    level="warn",
+                    source="quota-hold",
+                    email=email,
+                )
+        else:
+            try:
+                clear_free_quota_hold_if_recovered(email)
+            except Exception:
+                pass
         site_repo.upsert_binding(
             email,
             sid,
@@ -341,8 +874,31 @@ def _weekly_fields_from_row(r: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def sync_weekly_quota(email: str, *, auto_refresh: bool = True) -> dict[str, Any]:
-    """Pull official SuperGrok weekly credits; on auth failure refresh token once and retry."""
+def _parse_iso_ts(value: str) -> float | None:
+    """Parse ISO/Z timestamps to unix seconds; None if unknown."""
+    s = (value or "").strip()
+    if not s:
+        return None
+    try:
+        from datetime import datetime
+
+        cleaned = s.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(cleaned)
+        return float(dt.timestamp())
+    except Exception:
+        return None
+
+
+def sync_weekly_quota(
+    email: str,
+    *,
+    auto_refresh: bool = True,
+    client: Any = None,
+) -> dict[str, Any]:
+    """Pull official SuperGrok weekly credits; on auth failure refresh token once and retry.
+
+    Pass a shared ``httpx.Client`` as ``client`` for batch pulls to reuse connections.
+    """
     email = email.strip().lower()
     payload = load_auth_cache(email)
     if not payload or not payload.get("access_token"):
@@ -350,61 +906,88 @@ def sync_weekly_quota(email: str, *, auto_refresh: bool = True) -> dict[str, Any
 
     refreshed = False
     last_err: Exception | None = None
-    for attempt in range(2):
-        try:
-            if attempt > 0 or not payload.get("access_token"):
-                payload = load_auth_cache(email) or payload
-            snap = fetch_weekly_credits(payload["access_token"])
-            acct.update_account_fields(
-                email,
-                weekly_usage_pct=float(snap["usage_percent"]),
-                weekly_remaining_pct=float(snap["remaining_percent"]),
-                weekly_period_start=str(snap["period_start"]),
-                weekly_period_end=str(snap["period_end"]),
-                weekly_breakdown_json=json.dumps(
-                    snap.get("breakdown") or [], ensure_ascii=False
-                ),
-                weekly_synced_at=_now(),
-                weekly_error="",
-            )
-            return {"email": email, "refreshed_token": refreshed, **snap}
-        except Exception as exc:
-            last_err = exc
-            if attempt == 0 and auto_refresh and _is_auth_error(exc):
-                try:
-                    refresh_account(email, write_back=True)
-                    refreshed = True
-                    payload = load_auth_cache(email) or {}
-                    if not payload.get("access_token"):
+    owns_client = client is None
+    if owns_client:
+        client = make_quota_http_client(timeout=float(get_settings().quota_http_timeout_sec or 20))
+
+    try:
+        for attempt in range(2):
+            try:
+                if attempt > 0 or not payload.get("access_token"):
+                    payload = load_auth_cache(email) or payload
+                snap = fetch_weekly_credits_with_client(client, payload["access_token"])
+                acct.update_account_fields(
+                    email,
+                    weekly_usage_pct=float(snap["usage_percent"]),
+                    weekly_remaining_pct=float(snap["remaining_percent"]),
+                    weekly_period_start=str(snap["period_start"]),
+                    weekly_period_end=str(snap["period_end"]),
+                    weekly_breakdown_json=json.dumps(
+                        snap.get("breakdown") or [], ensure_ascii=False
+                    ),
+                    weekly_synced_at=_now(),
+                    weekly_error="",
+                )
+                return {"email": email, "refreshed_token": refreshed, **snap}
+            except Exception as exc:
+                last_err = exc
+                if attempt == 0 and auto_refresh and _is_auth_error(exc):
+                    try:
+                        refresh_account(email, write_back=True)
+                        refreshed = True
+                        payload = load_auth_cache(email) or {}
+                        if not payload.get("access_token"):
+                            break
+                        log_event(
+                            "weekly quota auth failed; refreshed token, retrying",
+                            source="quota",
+                            email=email,
+                        )
+                        continue
+                    except Exception as refresh_exc:
+                        last_err = RuntimeError(
+                            f"quota auth failed and refresh failed: {refresh_exc}"
+                        )
                         break
-                    log_event(
-                        "weekly quota auth failed; refreshed token, retrying",
-                        source="quota",
-                        email=email,
-                    )
-                    continue
-                except Exception as refresh_exc:
-                    last_err = RuntimeError(
-                        f"quota auth failed and refresh failed: {refresh_exc}"
-                    )
-                    break
-            break
-    assert last_err is not None
-    raise last_err
+                break
+        assert last_err is not None
+        raise last_err
+    finally:
+        if owns_client and client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 def sync_weekly_quota_all(
     *,
     only_enabled: bool = True,
     notify: bool = True,
+    force: bool = True,
+    min_age_sec: int | None = None,
 ) -> dict[str, Any]:
-    """Refresh weekly SuperGrok quota in parallel; optional desktop alerts after sync."""
+    """Refresh weekly SuperGrok quota in parallel; optional desktop alerts after sync.
+
+    Args:
+        force: When False, skip accounts whose weekly_synced_at is fresher than
+            ``min_age_sec`` (background worker uses this to avoid hammering xAI).
+        min_age_sec: Freshness window; defaults to settings.quota_min_age_sec.
+    """
+    import time as _time
+
     settings = get_settings()
     ok = 0
     fail = 0
     skipped = 0
     details: list[dict[str, Any]] = []
     rows = acct.list_accounts(enabled=True if only_enabled else None)
+    age_limit = (
+        int(min_age_sec)
+        if min_age_sec is not None
+        else int(settings.quota_min_age_sec or 0)
+    )
+    now_ts = _time.time()
     emails: list[str] = []
     for row in rows:
         email = row["email"]
@@ -414,19 +997,50 @@ def sync_weekly_quota_all(
                 {"email": email, "ok": False, "skipped": True, "error": "no auth cache"}
             )
             continue
+        if not force and age_limit > 0:
+            synced_at = _parse_iso_ts(str(row.get("weekly_synced_at") or ""))
+            if synced_at is not None and (now_ts - synced_at) < age_limit:
+                skipped += 1
+                details.append(
+                    {
+                        "email": email,
+                        "ok": True,
+                        "skipped": True,
+                        "cached": True,
+                        "error": f"fresh (<{age_limit}s)",
+                        "usage_percent": row.get("weekly_usage_pct"),
+                        "remaining_percent": row.get("weekly_remaining_pct"),
+                    }
+                )
+                continue
         emails.append(email)
 
-    workers = max(1, min(int(settings.quota_parallel_workers or 4), 8, max(1, len(emails))))
+    # Cap parallel workers higher than before for larger pools; still bounded.
+    workers = max(
+        1,
+        min(int(settings.quota_parallel_workers or 8), 16, max(1, len(emails) or 1)),
+    )
     if not emails:
         log_event(
-            f"weekly quota sync ok=0 fail=0 skipped={skipped}",
+            f"weekly quota sync ok=0 fail=0 skipped={skipped} force={force}",
             source="quota",
         )
-        return {"ok": 0, "fail": 0, "skipped": skipped, "details": details, "workers": 0}
+        return {
+            "ok": 0,
+            "fail": 0,
+            "skipped": skipped,
+            "details": details,
+            "workers": 0,
+            "force": force,
+            "elapsed_ms": 0,
+        }
 
-    def _one(email: str) -> dict[str, Any]:
+    timeout = float(settings.quota_http_timeout_sec or 20.0)
+    t0 = _time.time()
+
+    def _one(email: str, client: Any) -> dict[str, Any]:
         try:
-            snap = sync_weekly_quota(email, auto_refresh=True)
+            snap = sync_weekly_quota(email, auto_refresh=True, client=client)
             return {
                 "email": email,
                 "ok": True,
@@ -447,19 +1061,22 @@ def sync_weekly_quota_all(
             )
             return {"email": email, "ok": False, "error": str(exc)}
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(_one, email): email for email in emails}
-        for fut in as_completed(futures):
-            item = fut.result()
-            details.append(item)
-            if item.get("ok"):
-                ok += 1
-            else:
-                fail += 1
+    with make_quota_http_client(timeout=timeout) as client:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_one, email, client): email for email in emails}
+            for fut in as_completed(futures):
+                item = fut.result()
+                details.append(item)
+                if item.get("ok"):
+                    ok += 1
+                else:
+                    fail += 1
 
+    elapsed_ms = int((_time.time() - t0) * 1000)
     details.sort(key=lambda d: d.get("email") or "")
     log_event(
-        f"weekly quota sync ok={ok} fail={fail} skipped={skipped} workers={workers}",
+        f"weekly quota sync ok={ok} fail={fail} skipped={skipped} "
+        f"workers={workers} force={force} elapsed_ms={elapsed_ms}",
         source="quota",
     )
     alert_result: dict[str, Any] = {}
@@ -482,6 +1099,8 @@ def sync_weekly_quota_all(
         "fail": fail,
         "skipped": skipped,
         "workers": workers,
+        "force": force,
+        "elapsed_ms": elapsed_ms,
         "details": details,
         **alert_result,
     }
@@ -506,11 +1125,22 @@ def recommend_accounts(
         status = str(r.get("status") or "")
         if only_active and status not in ("active", "unknown"):
             continue
+        if status == "exhausted":
+            continue
         if r.get("cpa_unavailable"):
             continue
         weekly = _weekly_fields_from_row(r)
         rem = weekly.get("remaining_percent")
         usage = weekly.get("usage_percent")
+        at = str(r.get("account_type") or "").strip().lower()
+        type_label = {
+            "supergrok": "SuperGrok",
+            "free": "Free",
+            "team": "Team",
+            "unknown": "未知",
+        }.get(at, at or "未知")
+        # Prefer SuperGrok / Team over free (free has tight 24h model limits)
+        type_rank = {"supergrok": 0, "team": 1, "unknown": 2, "free": 3}.get(at, 2)
         if rem is None:
             # no weekly data yet — lower priority but still list if active
             score = -1.0
@@ -520,6 +1150,18 @@ def recommend_accounts(
             eligible = float(rem) >= float(min_remaining)
         if weekly.get("alert_level") == "critical":
             eligible = False
+        # Free accounts stay listable but deprioritized for "best pick"
+        if at == "free":
+            eligible = False if score < 50 else eligible
+        reason_bits = []
+        if rem is not None:
+            reason_bits.append(f"剩余 {rem}%")
+        else:
+            reason_bits.append("尚未同步周额度")
+        if at == "free":
+            reason_bits.append("Free 日限额易耗尽")
+        elif at == "supergrok":
+            reason_bits.append("SuperGrok")
         candidates.append(
             {
                 "email": r.get("email"),
@@ -533,16 +1175,18 @@ def recommend_accounts(
                 "cpa_failed": int(r.get("cpa_failed") or 0),
                 "has_password": bool(r.get("password")),
                 "access_exp": int(r.get("access_exp") or 0),
-                "reason": (
-                    f"剩余 {rem}%"
-                    if rem is not None
-                    else "尚未同步周额度"
-                ),
+                "account_type": at or "unknown",
+                "account_type_label": type_label,
+                "account_tier": str(r.get("account_tier") or ""),
+                "account_type_detail": str(r.get("account_type_detail") or ""),
+                "type_rank": type_rank,
+                "reason": " · ".join(reason_bits),
             }
         )
     candidates.sort(
         key=lambda x: (
             0 if x["eligible"] else 1,
+            int(x.get("type_rank") or 9),
             0 if x["remaining_percent"] is not None else 1,
             -(x["remaining_percent"] if x["remaining_percent"] is not None else -1),
             0 if x["status"] == "active" else 1,
@@ -1051,10 +1695,20 @@ def overview() -> dict[str, Any]:
             remote_error = "no site configured"
     except Exception as exc:
         remote_error = str(exc)
+
+    # Account plan mix (SuperGrok / Free / Team)
+    type_counts = {"supergrok": 0, "free": 0, "team": 0, "unknown": 0}
+    for r in acct.list_accounts(enabled=True) or []:
+        t = str(r.get("account_type") or "unknown").strip().lower() or "unknown"
+        if t not in type_counts:
+            t = "unknown"
+        type_counts[t] = int(type_counts.get(t) or 0) + 1
+
     return {
         "app_name": settings.app_name,
         "app_version": settings.app_version,
         "local": stats,
+        "by_type": type_counts,
         "remote_files": remote_count,
         "remote_error": remote_error,
         "cpa_base": (active or {}).get("base_url") or settings.cpa_base,

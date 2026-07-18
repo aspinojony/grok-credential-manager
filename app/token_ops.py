@@ -27,6 +27,101 @@ def jwt_payload(token: str) -> dict[str, Any]:
     return b64url_json(parts[1])
 
 
+def classify_account_type(auth_payload: dict[str, Any] | None) -> dict[str, Any]:
+    """Infer account plan type from xAI OAuth tokens + auth JSON.
+
+    Observed signals (best-effort, xAI may change claims):
+    - JWT ``tier`` present (≥1) → SuperGrok / paid pool
+    - JWT ``principal_type`` Team → team account
+    - No ``tier`` claim on access token → typically free / unsubscribed
+    - Scopes often include ``grok-cli:access`` and ``api:access``
+    """
+    payload = auth_payload if isinstance(auth_payload, dict) else {}
+    access = str(payload.get("access_token") or "").strip()
+    id_tok = str(payload.get("id_token") or "").strip()
+    claims: dict[str, Any] = {}
+    for tok in (access, id_tok):
+        if not tok:
+            continue
+        try:
+            claims.update(jwt_payload(tok))
+        except Exception:
+            continue
+
+    if not access and not claims:
+        return {
+            "account_type": "unknown",
+            "account_tier": "",
+            "account_scopes": "",
+            "account_type_detail": "无 access_token",
+            "label": "未知",
+        }
+
+    scope_raw = str(claims.get("scope") or claims.get("scp") or "").strip()
+    if isinstance(claims.get("scope"), list):
+        scope_raw = " ".join(str(x) for x in claims.get("scope") or [])
+    scopes = [s for s in scope_raw.replace(",", " ").split() if s]
+    principal = str(claims.get("principal_type") or "").strip()
+    tier_raw = claims.get("tier")
+    if tier_raw is None:
+        tier_raw = claims.get("subscription_tier") or claims.get("plan_tier")
+    tier_s = "" if tier_raw is None else str(tier_raw).strip()
+    try:
+        tier_n = int(float(tier_s)) if tier_s != "" else None
+    except (TypeError, ValueError):
+        tier_n = None
+
+    has_cli = any("grok-cli" in s or s.endswith(":cli") for s in scopes)
+    has_api = any(s == "api:access" or s.endswith("api:access") or s == "api" for s in scopes)
+
+    # Classification
+    account_type = "free"
+    label = "Free"
+    detail_parts: list[str] = []
+
+    if principal and principal.lower() in ("team", "organization", "org"):
+        account_type = "team"
+        label = "Team"
+        detail_parts.append(f"principal={principal}")
+    elif tier_n is not None and tier_n >= 1:
+        account_type = "supergrok"
+        label = "SuperGrok"
+        detail_parts.append(f"tier={tier_n}")
+    elif tier_s and tier_s.lower() not in ("0", "free", "none", "null"):
+        # non-numeric tier string
+        account_type = "supergrok"
+        label = "SuperGrok"
+        detail_parts.append(f"tier={tier_s}")
+    else:
+        account_type = "free"
+        label = "Free"
+        if tier_n == 0:
+            detail_parts.append("tier=0")
+        else:
+            detail_parts.append("JWT 无 tier")
+
+    caps: list[str] = []
+    if has_cli:
+        caps.append("CLI")
+    if has_api:
+        caps.append("API")
+    if caps:
+        detail_parts.append("+".join(caps))
+    if principal and account_type != "team":
+        detail_parts.append(principal)
+
+    return {
+        "account_type": account_type,
+        "account_tier": tier_s if tier_s != "" else (str(tier_n) if tier_n is not None else ""),
+        "account_scopes": " ".join(scopes),
+        "account_type_detail": " · ".join(detail_parts),
+        "label": label,
+        "principal_type": principal,
+        "has_cli": has_cli,
+        "has_api": has_api,
+    }
+
+
 def access_meta(access_token: str) -> dict[str, Any]:
     payload = jwt_payload(access_token)
     now = int(time.time())

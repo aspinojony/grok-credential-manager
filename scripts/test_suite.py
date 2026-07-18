@@ -229,7 +229,14 @@ def test_settings_validation() -> None:
 
 def test_notify_templates() -> None:
     section("notify templates")
-    from app.notify import _bar, _h, format_quota_alert, format_test_notify
+    from app.notify import (
+        _bar,
+        _h,
+        format_quota_alert,
+        format_status_alert,
+        format_status_recovered,
+        format_test_notify,
+    )
 
     q = format_quota_alert(
         email="a@b.com",
@@ -249,6 +256,15 @@ def test_notify_templates() -> None:
     check("escape helper", _h("<x>") == "&lt;x&gt;")
     check("bar ends", _bar(0).count("░") == 10 and _bar(100).count("█") == 10)
     check("test template", "GCM" in format_test_notify()["title"])
+    st = format_status_alert(
+        kind="sync_error",
+        summary="中转同步失败",
+        detail="connection refused",
+        level="critical",
+    )
+    check("status alert", "同步" in st["title"] and "connection refused" in st["telegram"])
+    rec = format_status_recovered(kind="account_bad", summary="账号状态已恢复 active", email="a@b.com")
+    check("status recover", "恢复" in rec["title"] and "a@b.com" in rec["telegram"])
 
 
 def test_token_ops() -> None:

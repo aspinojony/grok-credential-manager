@@ -71,7 +71,11 @@ class Settings(BaseSettings):
 
     quota_interval_sec: int = Field(default=1800, alias="QUOTA_INTERVAL_SEC")
     enable_quota_worker: bool = Field(default=True, alias="ENABLE_QUOTA_WORKER")
-    quota_parallel_workers: int = Field(default=4, alias="QUOTA_PARALLEL_WORKERS")
+    # Parallel HTTP pulls to GetGrokCreditsConfig (raise for larger pools)
+    quota_parallel_workers: int = Field(default=8, alias="QUOTA_PARALLEL_WORKERS")
+    # Background worker skips accounts synced more recently than this (seconds)
+    quota_min_age_sec: int = Field(default=300, alias="QUOTA_MIN_AGE_SEC")
+    quota_http_timeout_sec: float = Field(default=20.0, alias="QUOTA_HTTP_TIMEOUT_SEC")
 
     alert_warn_pct: float = Field(default=80.0, alias="ALERT_WARN_PCT")
     alert_critical_pct: float = Field(default=95.0, alias="ALERT_CRITICAL_PCT")
@@ -86,6 +90,30 @@ class Settings(BaseSettings):
     enable_backup_worker: bool = Field(default=True, alias="ENABLE_BACKUP_WORKER")
     backup_interval_sec: int = Field(default=86400, alias="BACKUP_INTERVAL_SEC")  # daily
     backup_keep: int = Field(default=14, alias="BACKUP_KEEP")
+
+    # Auto free-account replenish via local grok-register CLI (CPA_XAI_PATH)
+    # Trigger: usable Free (enabled + active/unknown) < min → register toward target
+    enable_auto_register: bool = Field(default=False, alias="ENABLE_AUTO_REGISTER")
+    auto_register_interval_sec: int = Field(default=900, alias="AUTO_REGISTER_INTERVAL_SEC")
+    auto_register_min_free: int = Field(default=2, alias="AUTO_REGISTER_MIN_FREE")
+    auto_register_target_free: int = Field(default=3, alias="AUTO_REGISTER_TARGET_FREE")
+    auto_register_batch: int = Field(default=2, alias="AUTO_REGISTER_BATCH")
+    auto_register_cooldown_sec: int = Field(default=3600, alias="AUTO_REGISTER_COOLDOWN_SEC")
+    auto_register_max_daily: int = Field(default=10, alias="AUTO_REGISTER_MAX_DAILY")
+    auto_register_timeout_sec: int = Field(default=1800, alias="AUTO_REGISTER_TIMEOUT_SEC")
+    # Reuse remint quiet hours by default (00:00–08:00)
+    auto_register_quiet_hours_enabled: bool = Field(
+        default=True, alias="AUTO_REGISTER_QUIET_HOURS_ENABLED"
+    )
+    auto_register_quiet_start_hour: int = Field(
+        default=0, alias="AUTO_REGISTER_QUIET_START_HOUR"
+    )
+    auto_register_quiet_end_hour: int = Field(
+        default=8, alias="AUTO_REGISTER_QUIET_END_HOUR"
+    )
+    # After register: import email/password + auth JSON and upload to active relay
+    auto_register_import: bool = Field(default=True, alias="AUTO_REGISTER_IMPORT")
+    auto_register_upload: bool = Field(default=True, alias="AUTO_REGISTER_UPLOAD")
 
     # Runtime overrides stored in DB can shadow these for alerts/notify via settings service
     setup_completed: bool = Field(default=False, alias="SETUP_COMPLETED")

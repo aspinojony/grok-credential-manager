@@ -156,10 +156,14 @@ def account_stats() -> dict[str, Any]:
         dead = conn.execute(
             "SELECT COUNT(*) AS c FROM accounts WHERE status IN ('error','dead','unavailable')"
         ).fetchone()["c"]
+        exhausted = conn.execute(
+            "SELECT COUNT(*) AS c FROM accounts WHERE status='exhausted'"
+        ).fetchone()["c"]
     return {
         "total": total,
         "enabled": enabled,
         "active": alive,
         "dead": dead,
+        "exhausted": exhausted,
         "by_status": {r["status"]: r["c"] for r in by_status},
     }

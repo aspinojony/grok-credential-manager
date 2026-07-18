@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -20,15 +21,20 @@ from .db import init_db, list_events, list_jobs, log_event
 from .backup import create_backup, list_backups
 from .notify import test_notify_channels
 from .remint_guard import list_open_circuits, reset_remint_guard
+from .auto_register import evaluate_auto_register, run_auto_register
 from .services import (
+    classify_all_account_types,
     delete_remote_auth,
     export_bundle,
     import_accounts_text,
+    import_auth_json_items,
+    import_auth_json_text,
     import_bundle,
     mint_account,
     mint_batch,
     overview,
     panel_settings_view,
+    process_free_quota_reenables,
     recommend_accounts,
     refresh_account,
     refresh_all_due,
@@ -119,6 +125,18 @@ def _run(fn, *args, **kwargs):
 class ImportBody(BaseModel):
     text: str
     default_proxy: str = ""
+
+
+class ImportAuthJsonBody(BaseModel):
+    """Paste one or more xAI / CLIProxy auth JSON objects."""
+
+    text: str = ""
+    items: List[Dict[str, Any]] = Field(default_factory=list)
+    password: str = ""
+    proxy: str = ""
+    label: str = ""
+    upload: bool = True
+    site_id: Optional[int] = None
 
 
 class AccountUpsert(BaseModel):
@@ -224,8 +242,22 @@ def api_accounts(
         item["has_password"] = bool(pw)
         item["password"] = "********" if pw else ""
         item["site_bindings"] = bindings.get(item.get("email") or "", [])
+        # Friendly type label for UI
+        at = str(item.get("account_type") or "").strip().lower()
+        item["account_type_label"] = {
+            "supergrok": "SuperGrok",
+            "free": "Free",
+            "team": "Team",
+            "unknown": "未知",
+        }.get(at, at or "未知")
         out.append(item)
     return {"items": out, "total": len(out)}
+
+
+@app.post("/api/accounts/classify-types")
+async def api_classify_account_types(only_enabled: bool = True) -> Dict[str, Any]:
+    """Re-detect SuperGrok / Free / Team from local auth JWTs for all accounts."""
+    return await _run(classify_all_account_types, only_enabled=only_enabled)
 
 
 @app.post("/api/accounts")
@@ -270,6 +302,71 @@ async def api_import_file(file: UploadFile = File(...)) -> Dict[str, Any]:
     raw = await file.read()
     text = raw.decode("utf-8", errors="replace")
     return import_accounts_text(text)
+
+
+@app.post("/api/import/auth-json")
+def api_import_auth_json(body: ImportAuthJsonBody) -> Dict[str, Any]:
+    """Import pre-minted xAI auth JSON (register machine / cpa_auths style)."""
+    if body.items:
+        return import_auth_json_items(
+            list(body.items),
+            password=body.password,
+            proxy=body.proxy,
+            label=body.label,
+            upload=body.upload,
+            site_id=body.site_id,
+        )
+    return import_auth_json_text(
+        body.text,
+        password=body.password,
+        proxy=body.proxy,
+        label=body.label,
+        upload=body.upload,
+        site_id=body.site_id,
+    )
+
+
+@app.post("/api/import/auth-json/files")
+async def api_import_auth_json_files(
+    files: List[UploadFile] = File(...),
+    password: str = Form(""),
+    proxy: str = Form(""),
+    label: str = Form(""),
+    upload: str = Form("true"),
+    site_id: Optional[int] = Form(None),
+) -> Dict[str, Any]:
+    """Multipart upload of one or more ``xai-*.json`` auth files."""
+    upload_flag = str(upload or "true").strip().lower() in ("1", "true", "yes", "on")
+    sid = int(site_id) if site_id not in (None, "", "null") else None
+    items: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    for f in files or []:
+        name = f.filename or "upload.json"
+        try:
+            raw = await f.read()
+            text = raw.decode("utf-8", errors="replace").strip()
+            if not text:
+                errors.append(f"{name}: empty file")
+                continue
+            payload = json.loads(text)
+            if not isinstance(payload, dict):
+                errors.append(f"{name}: root must be a JSON object")
+                continue
+            items.append({"payload": payload, "filename": name})
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+    result = import_auth_json_items(
+        items,
+        password=password,
+        proxy=proxy,
+        label=label,
+        upload=upload_flag,
+        site_id=sid,
+    )
+    if errors:
+        result["errors"] = list(result.get("errors") or []) + errors
+        result["skipped"] = int(result.get("skipped") or 0) + len(errors)
+    return result
 
 
 @app.post("/api/sync")
@@ -327,7 +424,11 @@ async def api_upload_one(email: str, body: Optional[PushBody] = None) -> Dict[st
 def api_disable(email: str) -> Dict[str, Any]:
     if not acct.get_account(email):
         raise HTTPException(404, "not found")
+    # Manual disable — clear auto-reenable latch so we don't fight the user
+    from .db import set_kv
+
     acct.update_account_fields(email, enabled=False, status="disabled")
+    set_kv(f"quota_auto_disabled:{email.strip().lower()}", "0")
     return {"email": email, "enabled": False}
 
 
@@ -335,8 +436,33 @@ def api_disable(email: str) -> Dict[str, Any]:
 def api_enable(email: str) -> Dict[str, Any]:
     if not acct.get_account(email):
         raise HTTPException(404, "not found")
+    from .db import set_kv
+
     acct.update_account_fields(email, enabled=True)
+    set_kv(f"quota_auto_disabled:{email.strip().lower()}", "0")
     return {"email": email, "enabled": True}
+
+
+@app.post("/api/quota/process-reenables")
+async def api_process_quota_reenables() -> Dict[str, Any]:
+    """Manually run free-quota cool-down re-enable pass."""
+    return await _run(process_free_quota_reenables)
+
+
+@app.get("/api/auto-register/status")
+def api_auto_register_status() -> Dict[str, Any]:
+    """Preview free-pool counts and whether a replenish would run."""
+    return evaluate_auto_register(force=False)
+
+
+@app.post("/api/auto-register/run")
+async def api_auto_register_run(force: bool = False) -> Dict[str, Any]:
+    """Run auto free-account replenish (register CLI + import).
+
+    ``force=true`` ignores min-free gate (still respects path / lock).
+    May open a browser via grok-register — host only.
+    """
+    return await _run(run_auto_register, force=force)
 
 
 @app.get("/api/events")
@@ -353,8 +479,14 @@ def api_jobs(limit: int = 50) -> Dict[str, Any]:
 async def api_usage(
     refresh: bool = False,
     weekly: bool = False,
+    force: bool = True,
     sort: str = "usage_desc",
 ) -> Dict[str, Any]:
+    """Usage overview.
+
+    - ``refresh=true``: also pull CPA/relay call stats (slower; use 同步活跃站 for that).
+    - ``weekly=true``: pull SuperGrok weekly quota (fast path; default force full re-fetch).
+    """
     if refresh:
         try:
             await _run(sync_from_cpa)
@@ -362,16 +494,17 @@ async def api_usage(
             raise HTTPException(500, str(exc)) from exc
     if weekly:
         try:
-            await _run(sync_weekly_quota_all)
+            await _run(sync_weekly_quota_all, force=force)
         except Exception as exc:
             raise HTTPException(500, str(exc)) from exc
     return await _run(usage_overview, sort=sort)
 
 
 @app.post("/api/usage/weekly")
-async def api_usage_weekly() -> Dict[str, Any]:
+async def api_usage_weekly(force: bool = True) -> Dict[str, Any]:
+    """Force-refresh official weekly quota only (does not re-sync relay auth files)."""
     try:
-        result = await _run(sync_weekly_quota_all)
+        result = await _run(sync_weekly_quota_all, force=force)
     except Exception as exc:
         raise HTTPException(500, str(exc)) from exc
     overview_data = await _run(usage_overview, sort="usage_desc")

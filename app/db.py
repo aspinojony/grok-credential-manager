@@ -152,6 +152,12 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
         "weekly_breakdown_json": "TEXT NOT NULL DEFAULT '[]'",
         "weekly_synced_at": "TEXT NOT NULL DEFAULT ''",
         "weekly_error": "TEXT NOT NULL DEFAULT ''",
+        # Account plan / capability classification (from JWT + scopes)
+        "account_type": "TEXT NOT NULL DEFAULT ''",
+        "account_tier": "TEXT NOT NULL DEFAULT ''",
+        "account_scopes": "TEXT NOT NULL DEFAULT ''",
+        "account_type_detail": "TEXT NOT NULL DEFAULT ''",
+        "account_type_synced_at": "TEXT NOT NULL DEFAULT ''",
     }
     for col, decl in additions.items():
         if col not in existing:

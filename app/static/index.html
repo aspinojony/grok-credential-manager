@@ -7,7 +7,7 @@
   <title>Grok Credential Manager</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/style.css?v=ui4" />
 </head>
 <body>
   <div id="authGate" class="auth-gate hidden">
@@ -74,6 +74,10 @@
         <button class="nav-item" data-view="settings"><span class="nav-ico">⚙</span>设置</button>
       </nav>
       <div class="sidebar-foot">
+        <div class="live-pill" id="livePill" title="面板状态">
+          <span class="live-dot"></span>
+          <span>Online</span>
+        </div>
         <div class="hint" id="activeSiteLabel">活跃站点：-</div>
         <div class="hint" id="versionLabel"></div>
       </div>
@@ -81,7 +85,8 @@
 
     <main class="main">
       <header class="top">
-        <div>
+        <div class="top-copy">
+          <div class="eyebrow" id="viewEyebrow">CONTROL DECK</div>
           <h1 id="viewTitle">总览</h1>
           <p class="sub" id="viewSub">账号健康 · 中转同步 · 周额度</p>
         </div>
@@ -94,19 +99,50 @@
       </header>
 
       <div id="alertBanner" class="alert-banner hidden" role="status"></div>
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
       <!-- Dashboard -->
       <section class="view active" id="view-dashboard">
-        <section class="cards" id="cards">
-          <div class="card"><div class="k">本地账号</div><div class="v" id="statTotal">-</div></div>
-          <div class="card good"><div class="k">Active</div><div class="v" id="statActive">-</div></div>
-          <div class="card bad"><div class="k">异常</div><div class="v" id="statDead">-</div></div>
-          <div class="card"><div class="k">远端凭证</div><div class="v" id="statRemote">-</div></div>
-          <div class="card"><div class="k">近 1h 成功</div><div class="v" id="statUsage1h">-</div></div>
-          <div class="card"><div class="k">累计成功</div><div class="v" id="statUsageAll">-</div></div>
-          <div class="card"><div class="k">周额度均用</div><div class="v" id="statWeekly">-</div></div>
-          <div class="card warn"><div class="k">额度告警</div><div class="v" id="statAlerts">-</div></div>
-        </section>
+        <div class="stat-section">
+          <div class="stat-section-h">
+            <h2>运行态势</h2>
+            <span class="hint">池子 · 中转 · 调用</span>
+          </div>
+          <section class="cards cards-health" id="cards">
+            <div class="card"><div class="k">本地账号</div><div class="v" id="statTotal">-</div></div>
+            <div class="card good"><div class="k">Active</div><div class="v" id="statActive">-</div></div>
+            <div class="card bad"><div class="k">异常</div><div class="v" id="statDead">-</div></div>
+            <div class="card"><div class="k">远端凭证</div><div class="v" id="statRemote">-</div></div>
+            <div class="card"><div class="k">近 1h 成功</div><div class="v" id="statUsage1h">-</div></div>
+            <div class="card"><div class="k">累计成功</div><div class="v" id="statUsageAll">-</div></div>
+            <div class="card"><div class="k">周额度均用</div><div class="v" id="statWeekly">-</div></div>
+            <div class="card warn"><div class="k">额度告警</div><div class="v" id="statAlerts">-</div></div>
+          </section>
+        </div>
+
+        <div class="stat-section">
+          <div class="stat-section-h">
+            <h2>账号类型</h2>
+            <span class="hint">JWT tier · SuperGrok / Free / Team</span>
+          </div>
+          <section class="cards cards-types">
+            <div class="card type-sg">
+              <div class="k">SuperGrok</div>
+              <div class="v" id="statTypeSG">-</div>
+              <div class="card-foot">付费周池 · tier≥1</div>
+            </div>
+            <div class="card type-free">
+              <div class="k">Free</div>
+              <div class="v" id="statTypeFree">-</div>
+              <div class="card-foot">免费号 · 无 tier</div>
+            </div>
+            <div class="card type-team">
+              <div class="k">Team</div>
+              <div class="v" id="statTypeTeam">-</div>
+              <div class="card-foot">团队主体</div>
+            </div>
+          </section>
+        </div>
 
         <section class="recommend-bar panel">
           <div class="recommend-h">
@@ -139,6 +175,7 @@
                 <select id="statusFilter">
                   <option value="">全部状态</option>
                   <option value="active">active</option>
+                  <option value="exhausted">exhausted 额度耗尽</option>
                   <option value="error">error</option>
                   <option value="unavailable">unavailable</option>
                   <option value="unknown">unknown</option>
@@ -158,6 +195,7 @@
                 <thead>
                   <tr>
                     <th>邮箱</th>
+                    <th>类型</th>
                     <th>状态</th>
                     <th>Access</th>
                     <th>周额度</th>
@@ -170,7 +208,11 @@
                 </thead>
                 <tbody id="tbody"></tbody>
               </table>
-              <p class="hint" id="usageNote">用量 = 中转调用统计 + SuperGrok 官方周额度。</p>
+              <p class="hint" id="usageNote">用量 = 中转调用统计 + SuperGrok 官方周额度。类型来自 JWT tier / scope（SuperGrok · Free · Team）。</p>
+              <div class="row" style="margin-top:8px">
+                <button class="btn sm" id="btnClassifyTypes" title="根据本地 auth_cache 的 JWT 重新识别账号类型">识别账号类型</button>
+                <span class="hint" id="typeClassifyMsg"></span>
+              </div>
             </div>
           </div>
           <div class="side">
@@ -185,6 +227,23 @@
               <div class="row">
                 <input type="file" id="fileImport" accept=".csv,.txt" />
               </div>
+            </div>
+            <div class="panel">
+              <h2>导入 Auth JSON</h2>
+              <p class="hint">注册机 / CPA 导出的 <code>xai-邮箱.json</code>（含 access / refresh token）。可粘贴或选多个文件。</p>
+              <textarea id="authJsonText" rows="6" placeholder='{"type":"xai","email":"a@b.com","access_token":"...","refresh_token":"..."}'></textarea>
+              <label class="check"><input type="checkbox" id="authJsonUpload" checked /> 导入后上传到活跃中转站</label>
+              <div class="row">
+                <input id="authJsonPassword" type="password" placeholder="可选：同时写入密码（方便 remint）" autocomplete="off" />
+              </div>
+              <div class="row">
+                <input id="authJsonProxy" placeholder="可选：代理" />
+                <button class="btn primary" id="btnAuthJsonImport">导入 JSON</button>
+              </div>
+              <div class="row">
+                <input type="file" id="fileAuthJson" accept=".json,application/json" multiple />
+              </div>
+              <p class="hint" id="authJsonMsg"></p>
             </div>
             <div class="panel">
               <h2>添加 / 更新单号</h2>
@@ -312,6 +371,6 @@
       </footer>
     </main>
   </div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=ui4"></script>
 </body>
 </html>
