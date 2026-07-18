@@ -90,11 +90,13 @@ def on_startup() -> None:
         and not settings.is_loopback
         and not (settings.panel_token or "").strip()
     ):
-        log_event(
-            "WARNING: binding non-loopback without PANEL_TOKEN",
-            level="warn",
-            source="app",
+        msg = (
+            f"Refusing to start: HOST={settings.host!r} is non-loopback but "
+            "PANEL_TOKEN is empty. Set PANEL_TOKEN or bind 127.0.0.1, "
+            "or set REQUIRE_PANEL_TOKEN_ON_PUBLIC=false (not recommended)."
         )
+        log_event(msg, level="error", source="app")
+        raise RuntimeError(msg)
     init_db()
     try:
         site_repo.bootstrap_from_env()
@@ -546,7 +548,10 @@ def api_settings() -> Dict[str, Any]:
 @app.put("/api/settings")
 def api_settings_put(body: SettingsBody) -> Dict[str, Any]:
     data = body.model_dump(exclude_none=True)
-    return update_panel_settings(data)
+    try:
+        return update_panel_settings(data)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.post("/api/export")

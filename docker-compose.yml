@@ -9,8 +9,11 @@ services:
       HOST: "0.0.0.0"
       PORT: "8787"
       DATA_DIR: /data
-      PANEL_TOKEN: ${PANEL_TOKEN:-}
+      # Required when HOST is non-loopback (container binds 0.0.0.0).
+      # Example: PANEL_TOKEN=please-change-me docker compose up -d
+      PANEL_TOKEN: ${PANEL_TOKEN:?Set PANEL_TOKEN in .env before docker compose up}
       MASTER_KEY: ${MASTER_KEY:-}
+      REQUIRE_PANEL_TOKEN_ON_PUBLIC: ${REQUIRE_PANEL_TOKEN_ON_PUBLIC:-true}
       CPA_BASE_URL: ${CPA_BASE_URL:-}
       CPA_MANAGEMENT_KEY: ${CPA_MANAGEMENT_KEY:-}
       WRITE_SITES_MODE: ${WRITE_SITES_MODE:-default}

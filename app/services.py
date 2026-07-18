@@ -280,6 +280,7 @@ def _is_auth_error(exc: BaseException) -> bool:
 
 
 def _alert_thresholds() -> tuple[float, float]:
+    """Return (warn, critical) usage % thresholds, clamped and ordered."""
     settings = get_settings()
     try:
         warn = float(get_kv("alert_warn_pct", str(settings.alert_warn_pct)))
@@ -289,6 +290,11 @@ def _alert_thresholds() -> tuple[float, float]:
         crit = float(get_kv("alert_critical_pct", str(settings.alert_critical_pct)))
     except (TypeError, ValueError):
         crit = float(settings.alert_critical_pct)
+    warn = max(0.0, min(100.0, warn))
+    crit = max(0.0, min(100.0, crit))
+    # If misconfigured (warn > crit), treat them as swapped so levels still make sense.
+    if warn > crit:
+        warn, crit = crit, warn
     return warn, crit
 
 
@@ -1132,6 +1138,38 @@ def panel_settings_view() -> dict[str, Any]:
 
 def update_panel_settings(body: dict[str, Any]) -> dict[str, Any]:
     """Persist runtime-tunable settings to settings_kv (and mark setup done)."""
+    body = dict(body or {})
+
+    # ── validate write mode ──
+    if "write_sites_mode" in body and body["write_sites_mode"] is not None:
+        mode = str(body["write_sites_mode"]).strip().lower()
+        allowed_modes = {"default", "all_enabled", "all", "multi"}
+        if mode not in allowed_modes:
+            raise ValueError(
+                f"write_sites_mode must be one of: default, all_enabled (got {mode!r})"
+            )
+        # normalize aliases
+        body["write_sites_mode"] = "all_enabled" if mode in ("all", "multi", "all_enabled") else "default"
+
+    # ── validate alert thresholds ──
+    warn_in = body.get("alert_warn_pct", None)
+    crit_in = body.get("alert_critical_pct", None)
+    if warn_in is not None or crit_in is not None:
+        cur_warn, cur_crit = _alert_thresholds()
+        try:
+            warn_v = float(warn_in) if warn_in is not None else cur_warn
+            crit_v = float(crit_in) if crit_in is not None else cur_crit
+        except (TypeError, ValueError) as exc:
+            raise ValueError("alert thresholds must be numbers") from exc
+        if not (0 <= warn_v <= 100) or not (0 <= crit_v <= 100):
+            raise ValueError("alert thresholds must be between 0 and 100")
+        if warn_v > crit_v:
+            raise ValueError(
+                f"alert_warn_pct ({warn_v}) must be ≤ alert_critical_pct ({crit_v})"
+            )
+        body["alert_warn_pct"] = warn_v
+        body["alert_critical_pct"] = crit_v
+
     mapping = {
         "write_sites_mode": "write_sites_mode",
         "alert_warn_pct": "alert_warn_pct",

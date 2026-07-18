@@ -109,18 +109,30 @@ function weeklyBarHtml(weekly, thresholds) {
   const th = thresholds || {};
   const warnAt = Number(th.warn_pct ?? w.alert_warn_pct ?? 80);
   const critAt = Number(th.critical_pct ?? w.alert_critical_pct ?? 95);
-  if (w.error && (w.usage_percent == null || w.usage_percent === undefined)) {
+  const hasUsage = w.usage_percent != null && w.usage_percent !== undefined;
+  const hasError = !!(w.error && String(w.error).trim());
+
+  // Hard failure: no usable snapshot at all
+  if (hasError && !hasUsage) {
     return `<span class="usage-sub" title="${escapeHtml(w.error)}">拉取失败</span>`;
   }
-  if (w.usage_percent == null || w.usage_percent === undefined) {
+  if (!hasUsage) {
     return `<span class="usage-sub">未同步</span>`;
   }
+
   const used = Number(w.usage_percent) || 0;
   const rem =
     w.remaining_percent != null ? Number(w.remaining_percent) : Math.max(0, 100 - used);
   const level =
     w.alert_level || (used >= critAt ? "critical" : used >= warnAt ? "warn" : null);
-  const cls = level === "critical" ? "hot" : level === "warn" ? "warm" : "ok";
+  // Stale snapshot after a later sync failure still shows last known bar + error mark
+  const cls = hasError
+    ? "stale"
+    : level === "critical"
+      ? "hot"
+      : level === "warn"
+        ? "warm"
+        : "ok";
   const end = w.period_end ? String(w.period_end).replace("T", " ").replace("Z", " UTC") : "";
   const parts = (w.breakdown || [])
     .map((b) => `${b.product || b.product_code}: ${Number(b.usage_percent || 0).toFixed(1)}%`)
@@ -130,17 +142,24 @@ function weeklyBarHtml(weekly, thresholds) {
     level ? `告警 ${level}（≥${level === "critical" ? critAt : warnAt}%）` : "",
     end ? `重置 ${end}` : "",
     parts,
+    hasError ? `最近同步失败: ${w.error}` : "",
   ]
     .filter(Boolean)
     .join("\n");
   return `
     <div class="weekly ${cls}" title="${escapeHtml(title)}">
       <div class="weekly-top">
-        <span class="weekly-pct">${used.toFixed(1)}%${level ? " ⚠" : ""}</span>
+        <span class="weekly-pct">${used.toFixed(1)}%${level ? " ⚠" : ""}${hasError ? " !" : ""}</span>
         <span class="usage-sub">剩 ${rem.toFixed(0)}%</span>
       </div>
       <div class="weekly-bar"><i style="width:${Math.min(100, Math.max(0, used))}%"></i></div>
-      <div class="usage-sub">${end ? "至 " + end.slice(0, 16) : ""}</div>
+      <div class="usage-sub">${
+        hasError
+          ? `<span class="weekly-sync-err">同步失败</span>`
+          : end
+            ? "至 " + end.slice(0, 16)
+            : ""
+      }</div>
     </div>`;
 }
 

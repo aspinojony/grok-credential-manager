@@ -958,6 +958,15 @@ code {
 .weekly.ok .weekly-pct { color: #86efac; }
 .weekly.warm .weekly-pct { color: #fcd34d; }
 .weekly.hot .weekly-pct { color: #fca5a5; }
+.weekly.stale .weekly-bar i {
+  background: linear-gradient(90deg, #94a3b8, #64748b);
+  opacity: 0.75;
+}
+.weekly.stale .weekly-pct { color: #cbd5e1; }
+.weekly-sync-err {
+  color: #fca5a5;
+  font-size: 11px;
+}
 
 /* ── Sites ───────────────────────────────────────────── */
 .sites-list {

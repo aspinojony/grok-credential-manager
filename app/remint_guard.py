@@ -53,6 +53,11 @@ def can_auto_remint(email: str) -> tuple[bool, str]:
     now = _now()
     state = get_remint_state(email)
 
+    # Circuit first — operators need to see open fuses even during quiet hours.
+    if state["circuit_open"]:
+        mins = max(1, int(state["seconds_to_retry"] / 60))
+        return False, f"circuit open (~{mins}m left, fails={state['fail_count']})"
+
     # Quiet hours: local wall clock (machine TZ)
     if settings.remint_quiet_hours_enabled:
         start = int(settings.remint_quiet_start_hour) % 24
@@ -65,10 +70,6 @@ def can_auto_remint(email: str) -> tuple[bool, str]:
         )
         if in_quiet:
             return False, f"quiet hours {start:02d}:00–{end:02d}:00"
-
-    if state["circuit_open"]:
-        mins = max(1, int(state["seconds_to_retry"] / 60))
-        return False, f"circuit open (~{mins}m left, fails={state['fail_count']})"
 
     cooldown = max(0, int(settings.remint_cooldown_sec or 0))
     # Cooldown from last attempt (success or fail that didn't open circuit)

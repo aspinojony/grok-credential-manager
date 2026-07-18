@@ -190,15 +190,15 @@ def parse_weekly_credits_response(body: bytes) -> dict[str, Any]:
         else:
             i = _skip_field(config, i, wire)
 
-    if (
-        usage_percent is None
-        or not math.isfinite(usage_percent)
-        or usage_percent < 0
-        or usage_percent > 100
-    ):
-        raise ValueError("weekly credits response missing valid usage percent")
     if period_start is None or period_end is None or period_end <= period_start:
         raise ValueError("weekly credits response missing valid period")
+
+    # Proto3 omits default floats: unused SuperGrok accounts often have no field 1.
+    # When the weekly period is present, treat a missing usage field as 0%.
+    if usage_percent is None:
+        usage_percent = 0.0
+    if not math.isfinite(usage_percent) or usage_percent < 0 or usage_percent > 100:
+        raise ValueError("weekly credits response missing valid usage percent")
 
     window_seconds = int((period_end - period_start).total_seconds())
     if window_seconds < 24 * 3600 or window_seconds > 31 * 24 * 3600:
