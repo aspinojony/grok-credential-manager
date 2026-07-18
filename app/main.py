@@ -21,7 +21,7 @@ from .db import init_db, list_events, list_jobs, log_event
 from .backup import create_backup, list_backups
 from .notify import test_notify_channels
 from .remint_guard import list_open_circuits, reset_remint_guard
-from .auto_register import evaluate_auto_register, run_auto_register
+from .auto_register import evaluate_auto_register, register_hub_status, run_auto_register
 from .services import (
     classify_all_account_types,
     delete_remote_auth,
@@ -455,6 +455,12 @@ def api_auto_register_status() -> Dict[str, Any]:
     return evaluate_auto_register(force=False)
 
 
+@app.get("/api/register/hub")
+def api_register_hub() -> Dict[str, Any]:
+    """Unified register + free-pool dashboard for the panel."""
+    return register_hub_status()
+
+
 @app.post("/api/auto-register/run")
 async def api_auto_register_run(force: bool = False) -> Dict[str, Any]:
     """Run auto free-account replenish (register CLI + import).
@@ -463,6 +469,17 @@ async def api_auto_register_run(force: bool = False) -> Dict[str, Any]:
     May open a browser via grok-register — host only.
     """
     return await _run(run_auto_register, force=force)
+
+
+@app.post("/api/register/import-latest")
+async def api_register_import_latest(upload: bool = True) -> Dict[str, Any]:
+    """Import latest accounts_*.txt + cpa_auths from CPA_XAI_PATH without registering."""
+    from .auto_register import _import_latest_batch, _register_root
+
+    root = _register_root()
+    if not root:
+        raise HTTPException(400, "CPA_XAI_PATH invalid or grok-register not found")
+    return await _run(lambda: _import_latest_batch(root, upload=upload))
 
 
 @app.get("/api/events")

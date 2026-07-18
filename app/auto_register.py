@@ -105,6 +105,86 @@ def _register_root() -> Path | None:
     return p
 
 
+def register_hub_status() -> dict[str, Any]:
+    """Unified status payload for the panel「注册 / 补号」page."""
+    settings = get_settings()
+    counts = count_usable_free()
+    root = _register_root()
+    now = _now()
+    last = int(get_kv("auto_register:last_run", "0") or "0")
+    cooldown = max(0, int(settings.auto_register_cooldown_sec or 0))
+    cooldown_left = max(0, cooldown - (now - last)) if last and cooldown else 0
+    day = _day_key()
+    daily = int(get_kv(f"auto_register:daily:{day}", "0") or "0")
+    running = get_kv("auto_register:running", "") == "1"
+    quiet, quiet_reason = _in_quiet_hours(settings)
+    plan = evaluate_auto_register(force=False)
+
+    # recent free accounts for UI table
+    free_rows: list[dict[str, Any]] = []
+    for r in acct.list_accounts() or []:
+        at = str(r.get("account_type") or "").lower()
+        st = str(r.get("status") or "")
+        if at != "free" and st != "exhausted":
+            continue
+        hold = int(get_kv(f"quota_hold:{r.get('email')}", "0") or "0")
+        free_rows.append(
+            {
+                "email": r.get("email"),
+                "status": st,
+                "enabled": bool(r.get("enabled")),
+                "account_type": at or "free",
+                "last_error": str(r.get("last_error") or "")[:160],
+                "hold_left_sec": max(0, hold - now) if hold else 0,
+                "auto_disabled": get_kv(f"quota_auto_disabled:{r.get('email')}", "") == "1",
+            }
+        )
+    free_rows.sort(key=lambda x: (0 if x.get("enabled") else 1, x.get("email") or ""))
+
+    log_path = Path(settings.data_dir) / "auto_register.log"
+    return {
+        "enabled": bool(settings.enable_auto_register),
+        "running": running,
+        "quiet": quiet,
+        "quiet_reason": quiet_reason,
+        "register_root": str(root) if root else "",
+        "register_ready": bool(root),
+        "cpa_xai_path": str(settings.cpa_xai_path or ""),
+        "counts": counts,
+        "plan": plan,
+        "last_run": last,
+        "last_run_ago_sec": (now - last) if last else None,
+        "cooldown_sec": cooldown,
+        "cooldown_left_sec": cooldown_left,
+        "daily": daily,
+        "max_daily": int(settings.auto_register_max_daily or 0),
+        "config": {
+            "min_free": int(settings.auto_register_min_free or 0),
+            "target_free": int(settings.auto_register_target_free or 0),
+            "batch": int(settings.auto_register_batch or 1),
+            "interval_sec": int(settings.auto_register_interval_sec or 900),
+            "timeout_sec": int(settings.auto_register_timeout_sec or 1800),
+            "import": bool(settings.auto_register_import),
+            "upload": bool(settings.auto_register_upload),
+            "quiet_hours_enabled": bool(settings.auto_register_quiet_hours_enabled),
+            "quiet_start": int(settings.auto_register_quiet_start_hour or 0),
+            "quiet_end": int(settings.auto_register_quiet_end_hour or 8),
+        },
+        "free_accounts": free_rows,
+        "log_path": str(log_path) if log_path else "",
+        "log_exists": log_path.is_file() if log_path else False,
+        "log_tail": _tail_log(log_path, 40) if log_path.is_file() else "",
+    }
+
+
+def _tail_log(path: Path, lines: int = 40) -> str:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(raw[-lines:])
+    except Exception:
+        return ""
+
+
 def evaluate_auto_register(*, force: bool = False) -> dict[str, Any]:
     """Decide whether to run a register batch. Does not start the browser unless needed."""
     settings = get_settings()

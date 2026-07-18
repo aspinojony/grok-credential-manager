@@ -7,7 +7,7 @@
   <title>Grok Credential Manager</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="/static/style.css?v=ui4" />
+  <link rel="stylesheet" href="/static/style.css?v=reg1" />
 </head>
 <body>
   <div id="authGate" class="auth-gate hidden">
@@ -69,6 +69,7 @@
       <nav class="nav">
         <button class="nav-item active" data-view="dashboard"><span class="nav-ico">◈</span>总览</button>
         <button class="nav-item" data-view="accounts"><span class="nav-ico">◎</span>账号池</button>
+        <button class="nav-item" data-view="register"><span class="nav-ico">✦</span>注册 / 补号</button>
         <button class="nav-item" data-view="usage"><span class="nav-ico">▣</span>用量 / 推荐</button>
         <button class="nav-item" data-view="sites"><span class="nav-ico">⬡</span>中转站点</button>
         <button class="nav-item" data-view="settings"><span class="nav-ico">⚙</span>设置</button>
@@ -257,6 +258,84 @@
         </div>
       </section>
 
+      <!-- Register hub (integrated grok-register) -->
+      <section class="view" id="view-register">
+        <div class="stat-section">
+          <div class="stat-section-h">
+            <h2>Free 池态势</h2>
+            <span class="hint">注册机 + 管理面板合一 · 仅补 Free 备用号</span>
+          </div>
+          <section class="cards cards-health" id="regCards">
+            <div class="card"><div class="k">Free 可用</div><div class="v" id="regFreeUsable">-</div></div>
+            <div class="card warn"><div class="k">额度耗尽</div><div class="v" id="regFreeExhausted">-</div></div>
+            <div class="card"><div class="k">Free 总计</div><div class="v" id="regFreeTotal">-</div></div>
+            <div class="card good"><div class="k">SuperGrok 可用</div><div class="v" id="regSgActive">-</div></div>
+            <div class="card"><div class="k">今日已补</div><div class="v" id="regDaily">-</div></div>
+            <div class="card"><div class="k">冷却剩余</div><div class="v" id="regCooldown">-</div></div>
+          </section>
+        </div>
+
+        <div class="grid">
+          <div class="panel">
+            <div class="panel-h">
+              <h2>补号控制</h2>
+              <span class="hint" id="regRunningBadge"></span>
+            </div>
+            <p class="hint" id="regPlanReason">加载中…</p>
+            <div class="adapter-help" id="regPathBox" style="margin-top:10px"></div>
+            <div class="row" style="margin-top:14px">
+              <button class="btn primary" id="btnRegRun">立即补号（按策略）</button>
+              <button class="btn warn" id="btnRegForce">强制补一批</button>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <button class="btn" id="btnRegImport">仅导入最新注册结果</button>
+              <button class="btn" id="btnRegRefresh">刷新状态</button>
+            </div>
+            <p class="hint" id="regActionMsg" style="margin-top:10px"></p>
+            <p class="hint" style="margin-top:8px">
+              触发：可用 Free &lt; 下限 → 向目标补齐；每批数量 / 冷却 / 日上限见右侧策略。
+              会调用本机注册机并可能弹出 Chrome（Turnstile）。主流量请继续用 SuperGrok。
+            </p>
+          </div>
+          <div class="panel">
+            <h2>策略一览</h2>
+            <div id="regConfigBox" class="hint">加载中…</div>
+            <div class="adapter-help" id="regConfigHint" style="margin-top:12px">
+              修改策略请编辑 <code>.env</code> 后重启服务（<code>ENABLE_AUTO_REGISTER</code> 等）。
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-h">
+            <h2>Free 账号列表</h2>
+            <span class="hint">耗尽会自动禁用约 24h，到期自动启用</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>邮箱</th>
+                  <th>状态</th>
+                  <th>启用</th>
+                  <th>冷却</th>
+                  <th>备注</th>
+                </tr>
+              </thead>
+              <tbody id="regFreeTbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-h">
+            <h2>注册日志</h2>
+            <span class="hint" id="regLogPath"></span>
+          </div>
+          <pre id="regLogTail" class="reg-log">暂无日志</pre>
+        </div>
+      </section>
+
       <!-- Usage -->
       <section class="view" id="view-usage">
         <div class="panel">
@@ -371,6 +450,6 @@
       </footer>
     </main>
   </div>
-  <script src="/static/app.js?v=ui4"></script>
+  <script src="/static/app.js?v=reg1"></script>
 </body>
 </html>

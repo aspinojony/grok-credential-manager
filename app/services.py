@@ -1764,6 +1764,14 @@ def panel_settings_view() -> dict[str, Any]:
         "cpa_xai_path": str(settings.cpa_xai_path or ""),
         "panel_token_set": bool(settings.panel_token),
         "setup_completed": get_kv("setup_completed", "0") in ("1", "true", "yes"),
+        # auto free register
+        "enable_auto_register": settings.enable_auto_register,
+        "auto_register_min_free": settings.auto_register_min_free,
+        "auto_register_target_free": settings.auto_register_target_free,
+        "auto_register_batch": settings.auto_register_batch,
+        "auto_register_cooldown_sec": settings.auto_register_cooldown_sec,
+        "auto_register_max_daily": settings.auto_register_max_daily,
+        "auto_register_interval_sec": settings.auto_register_interval_sec,
         # remint safety
         "remint_cooldown_sec": settings.remint_cooldown_sec,
         "remint_max_failures": settings.remint_max_failures,

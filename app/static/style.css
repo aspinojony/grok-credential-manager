@@ -1305,6 +1305,23 @@ code {
   font-size: 13.5px;
 }
 
+/* Register hub */
+.reg-log {
+  margin: 0;
+  max-height: 280px;
+  overflow: auto;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(7, 12, 20, 0.75);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .dash-site strong {
   font-size: 15px;
   font-weight: 600;

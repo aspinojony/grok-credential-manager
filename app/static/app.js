@@ -22,6 +22,11 @@ const VIEW_META = {
     sub: "导入 · Mint · 续期 · 类型识别 · 多站同步",
     eyebrow: "ACCOUNT POOL",
   },
+  register: {
+    title: "注册 / 补号",
+    sub: "注册机 + Free 池 · 自动补号 · 一键导入",
+    eyebrow: "REGISTER HUB",
+  },
   usage: {
     title: "用量 / 推荐",
     sub: "官方周额度 · 选号推荐 · 告警",
@@ -282,7 +287,133 @@ function switchView(name) {
   if (name === "settings") loadSettings().catch((e) => msg(e.message, true));
   if (name === "usage") loadUsageView().catch((e) => msg(e.message, true));
   if (name === "accounts") loadAccounts().catch((e) => msg(e.message, true));
+  if (name === "register") loadRegisterHub().catch((e) => msg(e.message, true));
   if (name === "dashboard") reloadDashboard().catch((e) => msg(e.message, true));
+}
+
+function fmtSec(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  if (s <= 0) return "—";
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.ceil(s / 60)}m`;
+  return `${(s / 3600).toFixed(1)}h`;
+}
+
+async function loadRegisterHub() {
+  const data = await api("/api/register/hub");
+  const c = data.counts || {};
+  if ($("regFreeUsable")) $("regFreeUsable").textContent = c.free_usable ?? "-";
+  if ($("regFreeExhausted")) $("regFreeExhausted").textContent = c.free_exhausted ?? "-";
+  if ($("regFreeTotal")) $("regFreeTotal").textContent = c.free_total ?? "-";
+  if ($("regSgActive")) $("regSgActive").textContent = c.supergrok_active ?? "-";
+  if ($("regDaily")) {
+    const max = data.max_daily || 0;
+    $("regDaily").textContent = max ? `${data.daily ?? 0}/${max}` : String(data.daily ?? 0);
+  }
+  if ($("regCooldown")) $("regCooldown").textContent = fmtSec(data.cooldown_left_sec);
+
+  const plan = data.plan || {};
+  if ($("regPlanReason")) {
+    $("regPlanReason").textContent = plan.reason || data.quiet_reason || "—";
+  }
+  if ($("regRunningBadge")) {
+    $("regRunningBadge").textContent = data.running
+      ? "● 注册中"
+      : data.enabled
+        ? "自动补号：开"
+        : "自动补号：关";
+    $("regRunningBadge").style.color = data.running ? "#fbbf24" : data.enabled ? "#6ee7b7" : "#94a3b8";
+  }
+  if ($("regPathBox")) {
+    const ready = data.register_ready ? "就绪" : "未找到注册机";
+    $("regPathBox").innerHTML =
+      `<strong>注册机路径</strong>：<code>${escapeHtml(data.register_root || data.cpa_xai_path || "—")}</code>` +
+      `<br/>状态：${escapeHtml(ready)}` +
+      (data.quiet ? `<br/>静默时段：${escapeHtml(data.quiet_reason || "是")}` : "");
+  }
+  const cfg = data.config || {};
+  if ($("regConfigBox")) {
+    $("regConfigBox").innerHTML = [
+      `自动补号：<b>${data.enabled ? "开启" : "关闭"}</b>`,
+      `下限 MIN：<b>${cfg.min_free ?? "-"}</b> · 目标 TARGET：<b>${cfg.target_free ?? "-"}</b>`,
+      `每批 BATCH：<b>${cfg.batch ?? "-"}</b> · 检查间隔：<b>${fmtSec(cfg.interval_sec)}</b>`,
+      `冷却：<b>${fmtSec(cfg.cooldown_sec || data.cooldown_sec)}</b> · 日上限：<b>${data.max_daily ?? "-"}</b>`,
+      `导入：${cfg.import ? "是" : "否"} · 上传中转：${cfg.upload ? "是" : "否"}`,
+      `静默：${cfg.quiet_hours_enabled ? `${cfg.quiet_start}:00–${cfg.quiet_end}:00` : "关"}`,
+      plan.should_run
+        ? `<span style="color:#6ee7b7">当前会触发补号 · batch ${plan.batch}</span>`
+        : `<span style="color:#94a3b8">当前不触发：${escapeHtml(plan.reason || "—")}</span>`,
+    ].join("<br/>");
+  }
+
+  const tbody = $("regFreeTbody");
+  if (tbody) {
+    const rows = data.free_accounts || [];
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="5" class="hint">暂无 Free 账号</td></tr>`;
+    } else {
+      tbody.innerHTML = rows
+        .map((r) => {
+          const hold =
+            r.hold_left_sec > 0 ? fmtSec(r.hold_left_sec) : r.auto_disabled ? "冷却中" : "—";
+          return `<tr>
+            <td><code>${escapeHtml(r.email || "")}</code></td>
+            <td>${badge(r.status)}</td>
+            <td>${r.enabled ? "是" : "否"}</td>
+            <td>${escapeHtml(hold)}</td>
+            <td class="hint">${escapeHtml((r.last_error || "").slice(0, 80))}</td>
+          </tr>`;
+        })
+        .join("");
+    }
+  }
+  if ($("regLogPath")) $("regLogPath").textContent = data.log_path || "";
+  if ($("regLogTail")) {
+    $("regLogTail").textContent = data.log_tail || (data.log_exists ? "(空)" : "暂无日志");
+  }
+  return data;
+}
+
+async function runRegister(force) {
+  const note = $("regActionMsg");
+  const label = force ? "强制补号" : "策略补号";
+  msg(`${label}启动中…（可能弹出 Chrome）`);
+  if (note) note.textContent = `${label}进行中，请稍候…`;
+  try {
+    const r = await api(`/api/auto-register/run?force=${force ? "true" : "false"}`, {
+      method: "POST",
+    });
+    const line = r.ran
+      ? `${label}${r.ok ? "完成" : "结束"} · batch ${r.batch ?? "?"} · ${r.reason || ""}`
+      : `未执行：${r.reason || "条件不满足"}`;
+    msg(line, !!(r.ran && !r.ok));
+    if (note) note.textContent = line;
+    await loadRegisterHub();
+    await loadAccounts().catch(() => {});
+  } catch (e) {
+    msg(String(e.message || e), true);
+    if (note) note.textContent = String(e.message || e);
+  }
+}
+
+async function importLatestRegister() {
+  const note = $("regActionMsg");
+  msg("导入最新注册结果…");
+  try {
+    const r = await api("/api/register/import-latest?upload=true", { method: "POST" });
+    const emails = (r.emails || []).length;
+    const imp = r.import_accounts || {};
+    const line = r.error
+      ? `导入跳过：${r.error}`
+      : `导入完成 · 账号 +${imp.imported || 0} 更新 ${imp.updated || 0} · 文件内 ${emails} 行`;
+    msg(line, !!r.error);
+    if (note) note.textContent = line;
+    await loadRegisterHub();
+    await loadAccounts().catch(() => {});
+  } catch (e) {
+    msg(String(e.message || e), true);
+    if (note) note.textContent = String(e.message || e);
+  }
 }
 
 function adapterByType(type) {
@@ -1358,6 +1489,14 @@ function bind() {
   if ($("btnMintBatch")) $("btnMintBatch").onclick = mintBatch;
   if ($("btnImport")) $("btnImport").onclick = doImport;
   if ($("btnClassifyTypes")) $("btnClassifyTypes").onclick = classifyTypes;
+  if ($("btnRegRun")) $("btnRegRun").onclick = () => runRegister(false);
+  if ($("btnRegForce")) $("btnRegForce").onclick = () => {
+    if (!confirm("强制补一批？将忽略可用 Free 数量门槛，并可能弹出 Chrome。")) return;
+    runRegister(true);
+  };
+  if ($("btnRegImport")) $("btnRegImport").onclick = importLatestRegister;
+  if ($("btnRegRefresh")) $("btnRegRefresh").onclick = () =>
+    loadRegisterHub().catch((e) => msg(e.message, true));
   if ($("btnAuthJsonImport")) $("btnAuthJsonImport").onclick = doAuthJsonImport;
   if ($("fileAuthJson")) {
     $("fileAuthJson").onchange = async (e) => {
